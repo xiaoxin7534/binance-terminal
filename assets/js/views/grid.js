@@ -252,31 +252,14 @@ export class GridView {
     this.cells.forEach((c) => c.setInterval(iv));
   }
 
+  /** FVG 指标参数改了：整面墙重算（序列按位置复用，不重建图表） */
   setIndicators() {
-    const ind = state.indicators;
-    // 分时没有 MACD，不参与重建判断
-    const needRebuild = this.cells.some((c) => c.mounted && !c.intraday && c.hasMacd !== ind.macd);
-    if (needRebuild) {
-      this.cells.forEach((c) => {
-        if (!c.mounted || c.intraday) return;
-        const range = c.chart ? c.chart.timeScale().getVisibleLogicalRange() : null;
-        const bars = c.bars, times = c.times, closes = c.closes;
-        c.unmountChart();
-        c.bars = bars; c.times = times; c.closes = closes;
-        c.mount();
-        if (range && c.chart) {
-          try { c.chart.timeScale().setVisibleLogicalRange(range); } catch (e) { /* ignore */ }
-        }
-      });
-    } else {
-      this.cells.forEach((c) => {
-        if (!c.mounted) return;
-        c.applyIndicators();
-        if (c.times.length) c.recalcIndicators();
-      });
-    }
-    // 分时格子只需重刷颜色
-    this.cells.forEach((c) => { if (c.mounted && c.intraday) c.paintBars(true); });
+    this.cells.forEach((c) => {
+      if (!c.mounted) return;
+      if (c.intraday) { c.paintBars(true); return; }
+      if (c.times.length) c.recalcFvg();
+      c.renderLegend(c.times.length - 1);
+    });
   }
 
   onFrame(dirty) {

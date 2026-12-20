@@ -5,9 +5,9 @@ import {
   state, market, seedMarket, applyTicks, applyFunding, onFrame, save,
   setSectorLabels, sectorLabels, setRegionLabels,
   matchTab, matchMkt, SECTOR_KEYS, TAB_KEYS, TAPE_SYMBOLS,
-  isFav, toggleFav, IND_DEFAULTS, addFavTo, currentFavGroup,
+  isFav, toggleFav, addFavTo, currentFavGroup,
 } from './core/store.js';
-import { openMenu, openParams } from './core/picker.js';
+import { openMenu } from './core/picker.js';
 import { fmtPrice, fmtPct, dirClass, fmtCompact } from './core/fmt.js';
 import { GridView } from './views/grid.js';
 import { ListView } from './views/list.js';
@@ -16,6 +16,7 @@ import { WatchView } from './views/watch.js';
 import { BigChart } from './views/bigchart.js';
 import { Scanner } from './views/scanner.js';
 import { Alerts } from './core/alerts.js';
+import { initFvgPanel } from './views/pine.js';
 
 const $ = (s) => document.querySelector(s);
 
@@ -606,33 +607,13 @@ function markActive() {
   document.querySelectorAll('#interval-seg button').forEach((b) => {
     b.classList.toggle('on', b.dataset.iv === state.interval);
   });
-  document.querySelectorAll('[data-ind]').forEach((b) => {
-    b.classList.toggle('on', !!state.indicators[b.dataset.ind]);
-  });
   $('#sync-range').checked = state.sync;
 }
 
 function bindToolbar() {
   $('#btn-watch').addEventListener('click', toggleWatch);
-
-  // 指标参数：整面墙 + 大图一起重算。序列按位置复用，只有周期变，不重建图表
-  $('#ind-params-btn').addEventListener('click', (e) => {
-    openParams(e.currentTarget, state.indParams, IND_DEFAULTS, (next) => {
-      state.indParams = next;
-      save();
-      grid.setIndicators();
-      for (const c of grid.cells) {
-        if (!c.mounted || !c.times || !c.times.length) continue;
-        c.renderHead();          // 爆量阈值改了就靠这里重判
-        if (!c.intraday) c.renderLegend(c.times.length - 1);
-      }
-      if (big && big.isOpen() && big.cell && big.cell.times.length) {
-        big.cell.recalcIndicators();
-        big.cell.renderLegend(big.cell.times.length - 1);
-      }
-      toast('指标参数已更新');
-    });
-  });
+  const fvgBtn = $('#fvg-btn');
+  if (fvgBtn) fvgBtn.addEventListener('click', () => openFvgPanel());
 
   $('#layout-seg').addEventListener('click', (e) => {
     const b = e.target.closest('[data-layout]');
@@ -651,16 +632,6 @@ function bindToolbar() {
     save();
     markActive();
     grid.setIntervalAll(state.interval);
-  });
-
-  document.querySelectorAll('[data-ind]').forEach((b) => {
-    b.addEventListener('click', () => {
-      const k = b.dataset.ind;
-      state.indicators[k] = !state.indicators[k];
-      save();
-      markActive();
-      grid.setIndicators();
-    });
   });
 
   $('#sync-range').addEventListener('change', (e) => {
@@ -827,6 +798,11 @@ async function refreshMarket() {
   } catch (e) { /* 网络抖动忽略，等下一轮 */ }
 }
 
+let fvgPanel = null;
+function openFvgPanel() {
+  if (fvgPanel) fvgPanel.open();
+}
+
 async function boot() {
   applyTheme(state.theme, false);
   applyLogScale(state.logScale, false);
@@ -893,16 +869,12 @@ async function boot() {
       ? list.symbols()
       : grid.filteredSymbols(state.mkt, state.tab, state.sector)),
     onDetailToggle: () => syncSubs(),
+    openFvg: () => openFvgPanel(),
     onSymbolChange: (sym) => {
       state.selected = sym;
       save();
       setActiveSymbol(sym);
       if (state.view === 'list' && list) list.select(sym);
-    },
-    onIndicatorsChanged: () => {
-      save();
-      markActive();
-      if (grid) grid.setIndicators();
     },
   });
   alerts = new Alerts($('#alerts'), {
@@ -924,6 +896,16 @@ async function boot() {
   document.querySelector('.app').classList.toggle('watch-off', !state.watchOpen);
   setListDetail(state.listDetailOpen);
   bindDetailResize();
+
+  fvgPanel = initFvgPanel({
+    onChange: () => {
+      if (grid) grid.setIndicators();
+      if (big && big.cell && big.cell.mounted) {
+        big.cell.recalcFvg();
+        big.cell.renderLegend(big.cell.times.length - 1);
+      }
+    },
+  });
 
   bindToolbar();
   bindTape();

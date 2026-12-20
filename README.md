@@ -182,6 +182,11 @@ node tools/shots.mjs before # 改界面前后各截一套图，存到 .shots/
 └────────┴─────────────────────────────────────────┘
 ```
 
+- **主图指标**：只有一套 **FVG + Smoothed MA 5/52/200**（你之前的 Pine 指标移植版，默认启用）——
+  FVG 缺口盒（三档失效判定）、5/52/200 均线 + 独立 EMA200、均线预测外推（Kalman 局部线性 / 线性 /
+  阻尼 / 二次回归，带误差带）、斜率标签。原来的均线 / 成交量 / MACD / BOLL / CVD / 持仓量已全部移除。
+  工具栏「FVG 指标」打开编辑面板：**参数**页改完立即生效并落盘；**Pine 脚本**页保存你的原始
+  Pine 源码（Pine 是 TradingView 专有语言，桌面端无法直接执行任意脚本，图表上跑的是等效 JS 实现）
 - **板块与分类**：列表页顶部有分类页签（全部 / 自选 / 新币上线 / Crypto / TradFi / **外汇** /
   Pre-IPO / Pre-Market / USDC / Chinese），下方还有按币安官方标签的板块 chip。
   **外汇合约**（USDJPYUSDC、EURUSDUSDC、GBPUSDUSDC、USDBRLUSDT）单独归到「外汇」板块，

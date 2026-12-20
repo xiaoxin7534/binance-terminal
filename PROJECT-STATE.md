@@ -3088,3 +3088,45 @@ socket + 手工解 chunked：读 `/fapi/v1/premiumIndex`（chunked + gzip）时
 - 「列表工具栏」：标签数 9 → 10（加了外汇）；窄屏下标签条改为**折行**而不是横向滚动裁掉
 
 exe 与便携包已重打（23:28）。
+
+---
+
+## 2026-12-21 00:40 · 主图换成 FVG 指标 + 指标编辑器（第 48 轮）
+
+用户：①集成 Pine 编辑器 ②把现有指标都删了 ③把之前做的 FVG 那套作为默认指标。
+
+### 1. 删掉的旧指标
+
+- cell.js：MA 四条、BOLL 三条、MACD 副图（hist/dif/dea）、成交量柱、对应图例与布局代码
+- bigchart.js：CVD、持仓量（含预取、独立 pane、工具栏按钮）、旧指标开关
+- app.js / index.html：指标开关按钮、参数弹层、大图 data-bind 按钮
+- 删除 `assets/js/core/ind.js`（旧指标数学库，已无引用）
+- 保留：爆量徽标（`state.indParams.spike`，默认 3）
+
+### 2. FVG 指标移植（来源：2026-11-28 chart-app）
+
+- `assets/js/core/fvg-ind.js`：IND 计算层（SMMA/EMA/WMA/SMA、ATR、最小二乘、Kalman、τ 阻尼、FVG 识别与三档失效）
+- `assets/js/core/fvg-model.js`：`computeFvg(candles, cfg, opts)` + `FVG_DEFAULTS`（对齐 chart-app CFG）
+- `assets/js/core/fvg-overlay.js`：OverlayPrimitive（FVG 盒 / 预测线 / 误差带 / 斜率标签）
+- cell.js：4 条均线 LineSeries + 挂在蜡烛序列上的 OverlayPrimitive；`recalcFvg()` 在加载/切币/换周期/改参数/换主题时重算；实时推送 300ms 节流；图例改为 MA5/MA52/MA200/EMA200
+- 大图复用同一个 Cell，自动生效
+
+### 3. 指标编辑器（pine.js）
+
+- 工具栏「FVG 指标」（格子墙 + 大图）打开面板，两个页签：
+  - **参数**：31 项（FVG 缺口 / 均线 / 预测外推），改动立即重算并写 localStorage（`state.fvg`）
+  - **Pine 脚本**：带行号的代码编辑区，载入 `assets/data/fvg.pine`（用户原脚本 991 行），编辑自动保存
+- 面板里明确注明：Pine Script 是 TradingView 专有语言，桌面端没有官方运行时，不能执行任意 Pine；
+  图表跑的是逐行移植的等效 JS 实现。
+- 没有集成 PineTS：它是 AGPL-3.0，打包进 exe 会要求整个应用开源，且对用户 991 行 v6 脚本
+  （自定义 type / box / line / label）支持不确定。需要的话可以作为可选方案再评估。
+
+### 验证
+
+`53/53`（删 2 条 CVD/持仓量用例，指标参数用例改为 FVG 用例）：
+- 「FVG 指标：默认启用，参数面板改动生效并持久化」：4 条均线、浮层已挂、FVG 盒与预测线有数据、
+  旧指标入口不存在、图例含 MA5/EMA200；改 len52→30 / maxBoxes→5 后盒子 ≤5、图例变 MA30、
+  localStorage 写入；Pine 脚本载入 >5000 字且含 indicator(；恢复默认后 len52=52、maxBoxes=20
+- 分时用例在刚过零点时当天只有十几根，门槛从 >20 放宽到 >3（仅 time 窗口）
+
+exe 与便携包已重打（00:39）。

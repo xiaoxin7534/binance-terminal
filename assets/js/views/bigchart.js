@@ -720,15 +720,6 @@ export class BigChart {
     this.boundChart = null;
     this.hoverIdx = -1;
     this.showDetail = !!state.bcDetailOpen;   // 默认打开，用户关过才记成 false
-    this.oiOn = false;
-    this.oiSeries = null;
-    this.cvdOn = state.cvd !== false;   // CVD 默认打开
-    this.cvdSeries = null;
-    this.cvdTimer = 0;
-    this.cvdPaneTimer = 0;
-    this.oiData = null;
-    this.oiCache = null;        // { key: 'sym|period', rows } 后台预取的持仓量
-    this.oiPrefetchTimer = 0;
     this.livePx = null;      // 最新成交价（逐笔 / K 线收盘），用来驱动头部报价
     this.quoteTimer = 0;
 
@@ -833,12 +824,8 @@ export class BigChart {
     this.root.querySelector('#bc-back').addEventListener('click', () => this.close());
     this.root.querySelector('#bc-close').addEventListener('click', () => this.close());
     this.root.querySelector('#bc-reset').addEventListener('click', () => this.resetView());
-    this.root.querySelector('#bc-oi-btn').addEventListener('click', () => this.setOI(!this.oiOn));
-    const cvdBtn = this.root.querySelector('#bc-cvd-btn');
-    if (cvdBtn) {
-      cvdBtn.classList.toggle('on', this.cvdOn);
-      cvdBtn.addEventListener('click', () => this.setCVD(!this.cvdOn));
-    }
+    const fvgBtn = this.root.querySelector('#bc-fvg-btn');
+    if (fvgBtn) fvgBtn.addEventListener('click', () => { if (this.ctx.openFvg) this.ctx.openFvg(); });
     this.root.querySelector('#bc-detail-btn').addEventListener('click', () => {
       this.setDetail(!this.showDetail);
       if (this.ctx.onDetailToggle) this.ctx.onDetailToggle(this.showDetail);
@@ -848,20 +835,6 @@ export class BigChart {
       const b = e.target.closest('button[data-iv]');
       if (!b || b.dataset.iv === this.interval) return;
       this.setInterval(b.dataset.iv);
-    });
-
-    this.indBar.addEventListener('click', (e) => {
-      const b = e.target.closest('button[data-bind]');
-      if (!b) return;
-      const k = b.dataset.bind;
-      // 和图表墙共用一套指标开关，两边永远一致
-      state.indicators[k] = !state.indicators[k];
-      if (this.ctx.onIndicatorsChanged) this.ctx.onIndicatorsChanged();
-      this.syncIndicators();
-      if (this.cell) {
-        this.cell.applyIndicators();
-        if (this.cell.times.length) this.cell.recalcIndicators();
-      }
     });
 
     this.toolBar.addEventListener('click', (e) => {
@@ -906,188 +879,6 @@ export class BigChart {
     if (this.draw) this.draw.schedule();
   }
 
-  /* ---------------- 持仓量叠加 ---------------- */
-  setOI(on) {
-    this.oiOn = !!on;
-    const btn = this.root.querySelector('#bc-oi-btn');
-    if (btn) btn.classList.toggle('on', this.oiOn);
-    this.applyOI();
-  }
-
-  /** 建/拆 OI 曲线。放在独立的 pane 2，不跟价格轴和成交量抢空间 */
-  applyOI() {
-    const cell = this.cell;
-    if (!cell || !cell.chart) return;
-    const chart = cell.chart;
-    if (this.oiSeries) {
-      try { chart.removeSeries(this.oiSeries); } catch (e) { /* ignore */ }
-      this.oiSeries = null;
-    }
-    if (!this.oiOn || !this.symbol || !this.symbol.endsWith('@f')) {
-      if (this.oiOn && this.symbol && !this.symbol.endsWith('@f')) {
-        // 现货没有持仓量，点了也白点，直接回弹
-        this.oiOn = false;
-        const b = this.root.querySelector('#bc-oi-btn');
-        if (b) b.classList.remove('on');
-      }
-      return;
-    }
-    const LC = window.LightweightCharts;
-    // 换品种 / 换周期时这条曲线是重建的，旧数据不能留着（否则预取回来会被
-    // 「已经有数据了」的判断挡住，白白多打一次接口）
-    this.oiData = null;
-    try {
-      this.oiSeries = chart.addSeries(LC.LineSeries, {
-        color: '#8b5cf6',
-        lineWidth: 1.4,
-        priceLineVisible: false,
-        lastValueVisible: true,
-        priceFormat: { type: 'volume' },
-      }, this.oiPane());
-    } catch (e) {
-      this.oiSeries = null;
-      return;
-    }
-    cell.schedulePaneHeights();
-    this.loadOI();
-  }
-
-  /** 持仓量放哪个 pane：CVD 开着就往后挪一位，两个都开时各占一格 */
-  oiPane() {
-    return this.cvdOn ? 3 : 2;
-  }
-
-  /* ---------------- CVD（累计买卖差） ----------------
-     用 K 线自带的「主动买成交量」算：每根 Δ = 2*tb - v，
-     从最左边那根开始累加就是 CVD 曲线。价格新高而 CVD 没跟上 = 买盘在撤，这是它最大的用处。
-     放在独立 pane 2，持仓量打开时挪到 pane 3。 */
-  setCVD(on) {
-    this.cvdOn = !!on;
-    state.cvd = this.cvdOn;
-    save();
-    const btn = this.root.querySelector('#bc-cvd-btn');
-    if (btn) btn.classList.toggle('on', this.cvdOn);
-    this.applyCVD();
-    this.applyOI();          // 持仓量的 pane 位置跟着变
-  }
-
-  applyCVD() {
-    const cell = this.cell;
-    if (!cell || !cell.chart) return;
-    const chart = cell.chart;
-    if (!this.cvdOn || cell.intraday) {
-      if (this.cvdSeries) {
-        try { chart.removeSeries(this.cvdSeries); } catch (e) { /* ignore */ }
-        this.cvdSeries = null;
-      }
-      return;
-    }
-    const bars = cell.bars || [];
-    // 老缓存只有 7 个字段（没有主动买量），算不出来就不画，别画一条错的线
-    if (bars.length < 2 || !bars[0] || bars[0].length < 8) return;
-
-    let cum = 0;
-    const data = new Array(bars.length);
-    for (let i = 0; i < bars.length; i++) {
-      const b = bars[i];
-      cum += 2 * b[7] - b[5];
-      data[i] = { time: Math.floor(b[0] / 1000), value: cum };
-    }
-
-    if (this.cvdSeries) {
-      // 已经建好就只换数据：反复 add/remove 会让价格轴跟着跳
-      this.cvdSeries.setData(data);
-      return;
-    }
-    const LC = window.LightweightCharts;
-    try {
-      this.cvdSeries = chart.addSeries(LC.LineSeries, {
-        color: '#2f6fed',
-        lineWidth: 1.4,
-        priceLineVisible: false,
-        lastValueVisible: true,
-        priceFormat: { type: 'volume' },
-      }, 2);
-    } catch (e) {
-      this.cvdSeries = null;
-      return;
-    }
-    this.cvdSeries.setData(data);
-    cell.schedulePaneHeights();     // 新开一个 pane，等布局稳定后压回 76px
-  }
-
-  /** 实时 K 线每根都会触发 onData，CVD 是累计量，1 秒刷一次足够 */
-  scheduleCVD() {
-    if (!this.cvdOn || this.cvdTimer) return;
-    this.cvdTimer = setTimeout(() => {
-      this.cvdTimer = 0;
-      this.applyCVD();
-    }, 800);
-  }
-
-  async loadOI() {
-    const sym = this.symbol;
-    if (!sym || !sym.endsWith('@f') || !this.oiSeries) return;
-    const period = this.oiPeriod();
-    const key = sym + '|' + period;
-    const btn = this.root.querySelector('#bc-oi-btn');
-    // 打开大图时后台已经拉过了，点开就是 0ms
-    if (this.oiCache && this.oiCache.key === key && this.oiCache.rows.length) {
-      this.applyOIRows(this.oiCache.rows);
-      return;
-    }
-    if (btn) { btn.classList.add('loading'); btn.title = '持仓量加载中…'; }
-    try {
-      const d = await api.oihist(sym, period, 500);
-      if (sym !== this.symbol || !this.oiSeries) return;
-      const rows = (d.h || []).map(([t, oi]) => ({ time: Math.floor(t / 1000), value: oi }));
-      this.oiCache = { key, rows };
-      this.applyOIRows(rows);
-    } catch (e) { /* 网络抖动忽略 */ } finally {
-      if (btn) { btn.classList.remove('loading'); btn.title = '持仓量'; }
-    }
-  }
-
-  applyOIRows(rows) {
-    if (!this.oiSeries) return;
-    this.oiData = rows;
-    this.oiSeries.setData(rows);
-    if (this.cell) this.cell.schedulePaneHeights();
-  }
-
-  /** 持仓量历史用哪个周期（分时图没 5m，统一按 5m 拉） */
-  oiPeriod() {
-    return ['time', '1m', '5m'].includes(this.interval) ? '5m' : this.interval;
-  }
-
-  /**
-   * 打开永续大图后，后台先把持仓量历史拿回来。
-   * 延后 2 秒：K 线 / 盘口 / 合约数据正在抢那条代理连接，
-   * 预取这时候插进来只会让首屏更慢（K 线预取踩过这个坑）。
-   */
-  scheduleOIPrefetch() {
-    clearTimeout(this.oiPrefetchTimer);
-    this.oiPrefetchTimer = 0;
-    const sym = this.symbol;
-    if (!sym || !sym.endsWith('@f')) return;
-    const iv = this.interval;
-    const period = this.oiPeriod();
-    const key = sym + '|' + period;
-    if (this.oiCache && this.oiCache.key === key) return;
-    this.oiPrefetchTimer = setTimeout(() => {
-      this.oiPrefetchTimer = 0;
-      if (this.symbol !== sym || this.interval !== iv) return;
-      if (this.oiCache && this.oiCache.key === key) return;
-      api.oihist(sym, period, 500).then((d) => {
-        if (this.symbol !== sym || this.interval !== iv) return;
-        const rows = (d.h || []).map(([t, oi]) => ({ time: Math.floor(t / 1000), value: oi }));
-        this.oiCache = { key, rows };
-        // 用户手快，已经点上「持仓量」并且在等数据了
-        if (this.oiOn && this.oiSeries && (!this.oiData || !this.oiData.length)) this.applyOIRows(rows);
-      }).catch(() => { /* 预取失败无所谓，点的时候还会再拉一次 */ });
-    }, 2000);
-  }
-
   /** 右侧盘口栏（复用列表页那块 DetailPanel） */
   setDetail(on) {
     this.showDetail = !!on;
@@ -1098,13 +889,6 @@ export class BigChart {
     if (btn) btn.classList.toggle('on', this.showDetail);
     if (this.showDetail) this.detailPanel.setSymbol(this.symbol);
     else this.detailPanel.renderEmpty();
-  }
-
-  syncIndicators() {
-    const ind = state.indicators;
-    this.indBar.querySelectorAll('button[data-bind]').forEach((b) => {
-      b.classList.toggle('on', !!ind[b.dataset.bind]);
-    });
   }
 
   setTool(tool) {
@@ -1125,12 +909,9 @@ export class BigChart {
     if (!this.cell) return;
     this.cell.setInterval(iv);
     this.bindChart();
-    if (this.cvdOn) this.applyCVD();
-    if (this.oiOn) this.applyOI();
     if (this.draw) this.draw.setKey(this.drawKey());
     this.hoverIdx = -1;
     this.showInfo(this.cell.times.length - 1);
-    this.scheduleOIPrefetch();
   }
 
   syncIv() {
@@ -1166,8 +947,6 @@ export class BigChart {
     this.mountCell();
     this.syncBar();
     if (this.showDetail) this.detailPanel.setSymbol(this.symbol);
-    if (this.oiOn) this.applyOI();
-    this.scheduleOIPrefetch();
   }
 
   close() {
@@ -1175,8 +954,6 @@ export class BigChart {
     this.hideTip();
     this.root.classList.add('hidden');
     document.body.classList.remove('bc-open');
-    clearTimeout(this.oiPrefetchTimer);
-    this.oiPrefetchTimer = 0;
     this.destroyCell();
     this.detailPanel.renderEmpty();
     if (this.ctx.onClose) this.ctx.onClose();
@@ -1187,15 +964,11 @@ export class BigChart {
       this.draw.destroy();
       this.draw = null;
     }
-    clearTimeout(this.cvdTimer);
-    clearTimeout(this.cvdPaneTimer);
     if (this.quoteTimer) {
       clearTimeout(this.quoteTimer);
       this.quoteTimer = 0;
     }
     this.livePx = null;
-    this.cvdTimer = 0;
-    this.cvdSeries = null;
     if (this.cell) {
       this.cell.destroy();
       this.cell = null;
@@ -1230,20 +1003,12 @@ export class BigChart {
     this.cell = cell;
 
     this.bindChart();
-    // K 线到位 / 实时更新时刷新 CVD（节流在 scheduleCVD 里）
+    // K 线到位 / 实时更新时刷新头部报价
     cell.onData = () => {
-      this.scheduleCVD();
       // 详情面板关着时没有逐笔流，K 线收盘是手上最新的价
       const c = this.cell;
       if (c && c.closes.length) this.setLivePx(c.closes[c.closes.length - 1]);
     };
-    cell.extraPanes = (panes) => {
-      const h = 76;
-      if (this.cvdSeries && panes[2] && panes[2].setHeight) panes[2].setHeight(h);
-      const oi = this.oiPane();
-      if (this.oiSeries && panes[oi] && panes[oi].setHeight) panes[oi].setHeight(h);
-    };
-    this.applyCVD();
 
     this.draw = new DrawLayer(cell, cell.host);
     this.draw.setKey(this.drawKey());
@@ -1306,7 +1071,6 @@ export class BigChart {
     this.root.querySelector('.bc-title').title = symLabel(sym);
 
     this.syncIv();
-    this.syncIndicators();
     this.syncQuote();
     this.showInfo((this.cell && this.cell.times.length - 1) || -1);
   }

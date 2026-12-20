@@ -1,5 +1,7 @@
 /* 全局状态 + 行情内存表 + 帧内批量更新 */
 
+import { FVG_DEFAULTS } from './fvg-model.js';
+
 const LS_KEY = 'binance-terminal.v1';
 
 export const DEFAULT_SYMBOLS = [
@@ -14,11 +16,6 @@ export const TAPE_SYMBOLS = [
 
 /** 指标参数默认值（「恢复默认」用，也让 cell.js 有单一事实来源） */
 export const IND_DEFAULTS = Object.freeze({
-  ma: [5, 52, 200],
-  ema: 200,
-  boll: 20,
-  bollMult: 2,
-  macd: [12, 26, 9],
   spike: 3,          // 爆量阈值：本根成交额 ≥ 前 20 根均额的 N 倍
 });
 
@@ -36,9 +33,10 @@ const DEFAULTS = {
   logScale: false,      // 价格轴用对数坐标（看长期涨跌幅更公平）
   sparkWin: 'time',     // 迷你走势的窗口：time(分时) / 5d / 1d / 1w / 1m
   sparkH: 84,           // 迷你走势的高度（可拖拽调整，默认 84）
-  indicators: { ma: true, vol: true, macd: true, boll: false },
-  // 指标参数：三条 SMA + 一条 EMA、BOLL 周期/倍数、MACD 快慢信号
-  indParams: { ...IND_DEFAULTS, ma: [...IND_DEFAULTS.ma], macd: [...IND_DEFAULTS.macd] },
+  // 主图指标只剩一套：FVG + Smoothed MA 5/52/200（用户自己的 Pine 脚本移植版）
+  fvg: { ...FVG_DEFAULTS },
+  // 指标参数（目前只剩爆量阈值）
+  indParams: { ...IND_DEFAULTS },
   sync: true,
   detailOpen: true,    // 多品种同列右侧详情侧板（默认打开）
   bcDetailOpen: true,  // 大图右侧盘口栏（默认打开）
@@ -120,7 +118,7 @@ function load() {
     }
     const out = {
       ...DEFAULTS, ...saved,
-      indicators: { ...DEFAULTS.indicators, ...(saved.indicators || {}) },
+      fvg: { ...DEFAULTS.fvg, ...(saved.fvg || {}) },
       indParams: { ...DEFAULTS.indParams, ...(saved.indParams || {}) },
       sort: { ...DEFAULTS.sort, ...(saved.sort || {}) },
       alert: { ...DEFAULTS.alert, ...(saved.alert || {}) },
@@ -150,7 +148,7 @@ export function save() {
         layout: state.layout, rows: state.rows,
         interval: state.interval, bcInterval: state.bcInterval, logScale: state.logScale,
         sparkWin: state.sparkWin, sparkH: state.sparkH,
-        indicators: state.indicators,
+        fvg: state.fvg,
         indParams: state.indParams,
         sync: state.sync, cells: state.cells, favs: state.favs,
         favGroups: state.favGroups, favGroup: state.favGroup,

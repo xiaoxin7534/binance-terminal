@@ -137,11 +137,7 @@
 
         <div class="tb-group">
           <span class="tb-label">指标</span>
-          <button class="chip on" data-ind="ma">均线</button>
-          <button class="chip on" data-ind="vol">成交量</button>
-          <button class="chip on" data-ind="macd">MACD</button>
-          <button class="chip" data-ind="boll">BOLL</button>
-          <button class="chip" id="ind-params-btn" title="指标参数：均线 / BOLL / MACD 周期">参数</button>
+          <button class="chip on" id="fvg-btn" title="FVG + Smoothed MA 5/52/200：点开编辑参数 / 查看 Pine 脚本">FVG 指标</button>
           <button class="chip" id="log-btn" title="价格轴用对数坐标（快捷键 L）：看长期涨跌幅更公平">对数</button>
         </div>
 
@@ -274,16 +270,11 @@
     </div>
 
     <div class="bc-ind" id="bc-ind">
-      <button class="chip" data-bind="ma">均线</button>
-      <button class="chip" data-bind="vol">成交量</button>
-      <button class="chip" data-bind="macd">MACD</button>
-      <button class="chip" data-bind="boll">BOLL</button>
+      <button class="chip on" id="bc-fvg-btn" title="FVG + Smoothed MA 5/52/200：点开编辑参数 / 查看 Pine 脚本">FVG 指标</button>
     </div>
 
     <div class="tb-spacer"></div>
 
-    <button class="chip bc-cvd-btn" id="bc-cvd-btn" title="叠加 CVD：累计买卖差（主动买量 − 主动卖量）">CVD</button>
-    <button class="chip bc-oi-btn" id="bc-oi-btn" title="叠加持仓量曲线（仅永续）">持仓量</button>
     <button class="chip bc-log-btn" id="bc-log-btn" title="价格轴用对数坐标（快捷键 L）">对数</button>
     <button class="chip bc-detail-btn" id="bc-detail-btn" title="显示 / 隐藏盘口与合约数据">盘口</button>
 
@@ -442,6 +433,37 @@
         <div class="hk"><kbd>Esc</kbd><span>退出大图</span></div>
         <p class="help-tip">光标模式下直接拖图元的端点可以改形状</p>
       </div>
+    </div>
+  </div>
+</div>
+
+<!-- ======================= FVG 指标 / Pine 脚本 ======================= -->
+<div class="pine-mask hidden" id="pine-mask">
+  <div class="pine-panel" id="pine-panel">
+    <div class="pine-head">
+      <div class="pine-title">FVG + Smoothed MA 5/52/200 <span class="pine-badge">Pine v6</span></div>
+      <div class="pine-tabs" id="pine-tabs">
+        <button data-ptab="params" class="on">参数</button>
+        <button data-ptab="code">Pine 脚本</button>
+      </div>
+      <button class="icon-btn" id="pine-close" title="关闭 (Esc)">✕</button>
+    </div>
+    <div class="pine-body">
+      <div class="pine-tab" data-pane="params" id="pine-params"></div>
+      <div class="pine-tab hidden" data-pane="code" id="pine-code-pane">
+        <div class="pine-note">Pine Script 是 TradingView 的专有语言，桌面端没有官方运行时，不能直接执行任意脚本。这里保存你的 Pine 源码；图表上运行的是逐行移植的等效 JS 实现，改「参数」会立即生效。</div>
+        <div class="pine-editor-wrap">
+          <pre class="pine-gutter" id="pine-gutter"></pre>
+          <textarea id="pine-code" spellcheck="false" autocomplete="off"></textarea>
+        </div>
+      </div>
+    </div>
+    <div class="pine-foot">
+      <button class="chip" id="pine-reset">恢复默认参数</button>
+      <span class="pine-status" id="pine-status"></span>
+      <div class="tb-spacer"></div>
+      <button class="chip" id="pine-save-code">保存脚本</button>
+      <button class="chip on" id="pine-apply">完成</button>
     </div>
   </div>
 </div>

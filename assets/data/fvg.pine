@@ -1,0 +1,990 @@
+//@version=6
+// ═══════════════════════════════════════════════════════════════════════════════
+//  FVG + Smoothed MA 5 / 52 / 200 —— 主图指标
+//  ---------------------------------------------------------------------------
+//  · 自动识别三K线公允价值缺口 (FVG)，跟踪失效状态；盒内显示缺口幅度百分比
+//  · 最近「看涨 N 个 + 看跌 N 个」FVG 自动叠加斐波那契回撤（0 = 近端 / 1 = 远端），最大缺口用强调色
+//  · 5 / 52 / 200 三条 Smoothed MA（默认 SMMA = Wilder 平滑，可切 EMA/WMA/SMA）
+//  · 独立 EMA 200 基准线（固定标准 EMA，紫色粗线，自带开关与预测外推，不受「平滑方式」影响）
+//  · 52-200 主云带 + 可选 5-52 短云带
+//  · 均线预测外推：线性 / 阻尼线性 / 二次回归 / 二次回归+阻尼，四模型可选
+//    阻尼通过等效步长 τ(h)=φ(1-φʰ)/(1-φ) 统一处理，避免直线外推无限发散
+//    误差带按距离渐隐：越远越不确定，视觉上也越淡
+//  · 斜率标签按「预测期末位移 vs ATR」分三色：上行 / 走平 / 下行
+//  · 多因子过滤：均线趋势 / MACD（MACD 内部计算，不在本图绘制）
+//  ---------------------------------------------------------------------------
+//  配套副图：MACD_6_13_5_Pane.pine
+// ═══════════════════════════════════════════════════════════════════════════════
+indicator("FVG + Smoothed MA 5/52/200", shorttitle = "FVG+SMMA 5/52/200", overlay = true,
+     max_boxes_count = 500, max_lines_count = 500, max_labels_count = 500)
+
+// ───────────────────────────────────────────────────────────────────────────────
+//  数据类型
+// ───────────────────────────────────────────────────────────────────────────────
+type FVG
+    box   bx
+    float top
+    float bot
+    bool  bull
+    bool  dead
+    int   startBar
+
+// 卡尔曼状态：[水平, 斜率] 及其 2x2 协方差
+type KSt
+    float lvl
+    float slp
+    float p00
+    float p01
+    float p11
+
+// ───────────────────────────────────────────────────────────────────────────────
+//  ① Smoothed MA（5 / 52 / 200）
+// ───────────────────────────────────────────────────────────────────────────────
+gMA = "① Smoothed MA 平滑均线"
+
+showMA    = input.bool(true,   "显示均线",                              group = gMA)
+maType    = input.string("SMMA", "平滑方式", options = ["SMMA", "EMA", "WMA", "SMA"],
+     tooltip = "SMMA = Wilder 平滑 (ta.rma)，即 TradingView 内置 Smoothed Moving Average 的算法。\n三条均线共用此设置。", group = gMA)
+srcMA     = input.source(close,"数据源",                                group = gMA)
+
+lenFast5  = input.int(5,       "短快线周期", minval = 1,                group = gMA)
+colFast5  = input.color(#FF9800, "短快线颜色",                           group = gMA)
+lwFast5   = input.int(1,       "短快线粗细", minval = 1, maxval = 5,     group = gMA)
+showFast5 = input.bool(true,   "显示短快线",                             group = gMA)
+
+lenFast   = input.int(52,      "快线周期", minval = 1,                  group = gMA)
+colFast   = input.color(#089981, "快线颜色",                            group = gMA)
+lwFast    = input.int(1,       "快线粗细", minval = 1, maxval = 5,      group = gMA)
+
+lenSlow   = input.int(200,     "慢线周期", minval = 1,                  group = gMA)
+colSlow   = input.color(#000000, "慢线颜色",                            group = gMA)
+lwSlow    = input.int(1,       "慢线粗细", minval = 1, maxval = 5,      group = gMA)
+
+showCloud      = input.bool(true,  "填充 52-200 云带",                    group = gMA)
+showCloudShort = input.bool(true,  "填充 5-52 短云带",                    group = gMA)
+showCross      = input.bool(true,  "标记 52/200 金叉死叉",                group = gMA)
+showCross5     = input.bool(true,  "标记 5/52 金叉死叉",                  group = gMA,
+     tooltip = "5 周期线对价格反应极快，交叉信号频繁，默认关闭以免干扰。")
+
+// ── ①b 独立 EMA 200：固定用标准 EMA，不受上方「平滑方式」影响 ──
+gEMA = "①b EMA 200 长期趋势线"
+
+showEMA200 = input.bool(true, "显示 EMA 200", group = gEMA,
+     tooltip = "独立于 ① 组三条均线，固定用标准 EMA（ta.ema）计算，不受「平滑方式」下拉影响。\n" +
+          "用途：给图表一条稳定的长期多空分界线。不参与 FVG 过滤、不触发警报。\n" +
+          "预测外推不在这里控制，在「② 均线预测外推」组里的 EMA200 勾选框单独开关。\n" +
+          "⚠ ① 组的慢线默认也是 200 周期（SMMA）且为黑色细线，两者位置接近。\n" +
+          "如果觉得重叠看不清，把慢线颜色改掉，或直接把慢线周期设成别的值。")
+lenEMA200  = input.int(200, "EMA 周期", minval = 1,                        group = gEMA)
+colEMA200  = input.color(#673AB7, "EMA 颜色",                              group = gEMA)
+lwEMA200   = input.int(3, "EMA 粗细", minval = 1, maxval = 4,              group = gEMA,
+     tooltip = "TradingView 的 plot 线宽上限是 4。默认 3 已经是明显的粗线。")
+
+smoothMA(src, len) =>
+    switch maType
+        "SMMA" => ta.rma(src, len)
+        "EMA"  => ta.ema(src, len)
+        "WMA"  => ta.wma(src, len)
+        "SMA"  => ta.sma(src, len)
+        =>      ta.rma(src, len)
+
+ma5    = smoothMA(srcMA, lenFast5)
+maFast = smoothMA(srcMA, lenFast)
+maSlow = smoothMA(srcMA, lenSlow)
+
+// 独立 EMA 200：固定走 ta.ema，不经过 smoothMA，所以不受「平滑方式」影响
+ema200 = ta.ema(srcMA, lenEMA200)
+
+// 绘制顺序：EMA200（最底层，粗黑基准线）→ 慢线 → 快线 → 短快线（后者叠在上层）
+pEMA200 = plot(showEMA200 ? ema200 : na, "EMA 200", color = colEMA200, linewidth = lwEMA200)
+pSlow = plot(showMA ? maSlow : na, "Smoothed MA 200 close", color = colSlow,  linewidth = lwSlow)
+pFast = plot(showMA ? maFast : na, "Smoothed MA 52 close",  color = colFast,  linewidth = lwFast)
+p5    = plot(showMA and showFast5 ? ma5 : na, "Smoothed MA 5 close", color = colFast5, linewidth = lwFast5)
+
+cloudCol      = maFast > maSlow ? color.new(#089981, 90) : color.new(#F23645, 90)
+cloudShortCol = ma5 > maFast    ? color.new(colFast5, 93) : color.new(#F23645, 93)
+
+fill(pFast, pSlow, color = showMA and showCloud ? cloudCol : na, title = "MA Cloud 52-200")
+fill(p5,    pFast, color = showMA and showFast5 and showCloudShort ? cloudShortCol : na, title = "MA Cloud 5-52")
+
+goldenX = ta.crossover(maFast,  maSlow)
+deathX  = ta.crossunder(maFast, maSlow)
+
+plotshape(showMA and showCross and goldenX, "52/200 金叉", shape.triangleup,
+     location.belowbar, color.new(#089981, 0), size = size.tiny)
+plotshape(showMA and showCross and deathX,  "52/200 死叉", shape.triangledown,
+     location.abovebar, color.new(#F23645, 0), size = size.tiny)
+
+x5Up = ta.crossover(ma5,  maFast)
+x5Dn = ta.crossunder(ma5, maFast)
+
+plotshape(showMA and showFast5 and showCross5 and x5Up, "5/52 金叉", shape.circle,
+     location.belowbar, color.new(colFast5, 0), size = size.tiny)
+plotshape(showMA and showFast5 and showCross5 and x5Dn, "5/52 死叉", shape.circle,
+     location.abovebar, color.new(colFast5, 0), size = size.tiny)
+
+// ───────────────────────────────────────────────────────────────────────────────
+//  ② 均线预测外推（线性 / 阻尼 / 二次回归）
+// ───────────────────────────────────────────────────────────────────────────────
+gProj = "② 均线预测外推"
+
+proj5      = input.bool(false, "5",   group = gProj, inline = "pjOn")
+proj52     = input.bool(true,  "52",  group = gProj, inline = "pjOn")
+proj200    = input.bool(false, "200", group = gProj, inline = "pjOn",
+     tooltip = "勾选哪条均线，就画出哪条的预测延长线。可单开、多开或全关。\n预测线只作几何参考，不参与 FVG 过滤，也不触发任何警报。")
+projEMA    = input.bool(true,  "EMA200", group = gProj, inline = "pjOn",
+     tooltip = "①b 组那条独立 EMA200 基准线的预测，和上面的「200」是两个不同对象：\n" +
+          "「200」    = ① 组慢线，SMMA 200，受「平滑方式」下拉影响\n" +
+          "「EMA200」= ①b 组，固定标准 ta.ema(200)，不受平滑方式影响\n" +
+          "两者周期相同、位置接近，同时开启时预测线会几乎重合，建议只开一个。\n" +
+          "本项只控制预测线，基准线本身由「①b」组的「显示 EMA 200」控制。")
+
+projModel = input.string("Kalman 局部线性趋势", "预测模型",
+     options = ["线性外推（原版）", "阻尼线性", "二次回归", "二次回归+阻尼", "Kalman 局部线性趋势"], group = gProj,
+     tooltip = "线性外推（原版）＝斜率恒定，直线延伸，会无限发散。\n" +
+          "阻尼线性＝斜率每根按 φ 衰减，路径收敛到有限终点。\n" +
+          "二次回归＝用二次多项式拟合均线，能提前弯出转向。\n" +
+          "二次回归+阻尼＝曲率与斜率同时衰减，既有弯度又不会飞出图外。\n" +
+          "Kalman 局部线性趋势＝用状态空间滤波递推 [水平, 斜率]，斜率自带不确定度，\n" +
+          "误差带改用滤波器协方差而非 ATR。注意：局部水平模型的稳态解就是 EMA，\n" +
+          "所以它并非「不是均线」，而是把平滑强度从拍脑袋变成由噪声比推导。\n" +
+          "—— 全部是对历史数据的结构外推，Pine 没有真正的未来数据。")
+
+useLog = input.bool(true, "对数域计算（log 价格）", group = gProj,
+     tooltip = "勾选后，拟合与预测都在 log 空间进行，最后再 exp 回价格。\n" +
+          "价格是乘性、恒正的，log 化后收益率可加、方差更稳定，长视界外推不易被价格量级扭曲。\n" +
+          "误差带也会自动变成等比带宽（涨跌幅形式）。")
+
+kalNoise = input.float(1.0, "Kalman 观测噪声", minval = 0.05, maxval = 20.0, step = 0.05, group = gProj,
+     tooltip = "观测噪声相对 ATR 的倍数。调大 → 更平滑、更滞后；调小 → 更跟手、更抖。\n仅在模型选 Kalman 时生效。")
+kalSlope = input.float(0.05, "Kalman 斜率噪声", minval = 0.001, maxval = 1.0, step = 0.005, group = gProj,
+     tooltip = "斜率过程噪声相对观测噪声的比例。调大 → 斜率转向更灵敏，但更容易被噪声带偏。\n" +
+          "实测（ATR 2%、均线观测噪声 ≈ ATR/√52）：\n" +
+          "0.02 → 斜率误差 3.8%　0.05 → 7.5%　0.08 → 12.7%　0.15 → 31.0%\n" +
+          "0.15 以上斜率估计已接近噪声主导，误差带也会被撑得很宽。建议 0.05~0.08。\n仅在模型选 Kalman 时生效。")
+
+projLen  = input.int(30, "投影K线数", minval = 1, maxval = 500, group = gProj)
+slopeWin = input.int(20, "回归窗口",  minval = 5, maxval = 200, group = gProj,
+     tooltip = "对最近 N 根均线做最小二乘拟合。窗口越大越平滑，但转向越滞后。")
+projSeg  = input.int(8,  "折线段数",  minval = 1, maxval = 40,  group = gProj,
+     tooltip = "预测线由多少条短线段拼成。段数越多曲线越平滑，占用的绘图对象也越多。\n" +
+          "Vela 下建议 4~6：对象越少越稳，低对比度时少段折线反而更容易看清。")
+
+projMaxAtr = input.float(6.0, "最大投影幅度 (× ATR，0 = 不限)", minval = 0, maxval = 50, step = 0.5, group = gProj,
+     tooltip = "外推位移的绝对值上限，按 ATR 计。\n" +
+          "Kalman / 二次回归在急涨急跌段可能给出极端斜率，投影线会直接冲出可视区，看起来就像「根本没画出来」。\n" +
+          "默认 6 → 最多偏离当前均线 6 个 ATR。设为 0 恢复原版的无限制行为。")
+
+dampPhi = input.float(0.97, "阻尼系数 φ", minval = 0.50, maxval = 1.0, step = 0.01, group = gProj,
+     tooltip = "φ 控制趋势衰减速度。等效视界 = φ/(1-φ) 根：\n" +
+          "φ=0.90 → 约 9 根　　φ=0.95 → 约 19 根\n" +
+          "φ=0.97 → 约 32 根　　φ=0.98 → 约 49 根\n" +
+          "φ=1 等同于不做阻尼（即原版直线外推）。\n" +
+          "建议让等效视界略大于「投影K线数」，否则预测线会提前压平。")
+
+bandMode   = input.string("Kalman 协方差", "误差带", options = ["ATR × √t（原）", "回归预测区间", "Kalman 协方差", "关闭"], group = gProj,
+     tooltip = "ATR × √t：按波动率张开，反映价格波动的不确定性。\n" +
+          "回归预测区间：按最小二乘的预测标准差张开，反映拟合本身的不确定性（通常更窄）。\n" +
+          "Kalman 协方差：用状态滤波器自己的预测方差 σ²=p00+2τp01+τ²p11+h·qL 张开，最贴合「模型自认的不确定度」。\n" +
+          "—— 误差带与预测模型相互独立，可任意组合。")
+bandAtrLen = input.int(14, "误差带 ATR 周期", minval = 1, group = gProj)
+bandK      = input.float(1.0, "误差带倍数", minval = 0.1, maxval = 5.0, step = 0.1, group = gProj,
+     tooltip = "ATR 模式：ATR 的倍数。回归模式：预测标准差的倍数（1σ ≈ 68%，2σ ≈ 95%）。")
+showSlopeTag = input.bool(true, "显示斜率数值", group = gProj)
+projTransp   = input.int(25, "线条透明度", minval = 0, maxval = 100, group = gProj)
+
+quadGate = input.bool(true, "二次项显著性筛选（t 检验）", group = gProj,
+     tooltip = "二次回归的曲率 c 是估出来的，误差会在长视界上被平方放大。\n" +
+          "开启后先算 t = |c| / se(c)，t 低于阈值就把 c 置零、退回直线，避免把噪声当转向。\n" +
+          "关闭则无条件使用拟合值——曲率不显著时线会为了弯而弯。\n" +
+          "仅对「二次回归」两个模型生效；当前 t 值显示在状态面板。")
+quadT = input.float(2.0, "显著性阈值 t", minval = 0.5, maxval = 5.0, step = 0.1, group = gProj,
+     tooltip = "经验值：2.0 约对应 95% 置信。窗口很小（<10）时 t 检验本身不可靠，建议放宽到 1.5 或直接关闭筛选。")
+
+// ── 模型开关 ──
+isQuad = projModel == "二次回归" or projModel == "二次回归+阻尼"
+isKal  = projModel == "Kalman 局部线性趋势"
+usePhi = projModel == "阻尼线性" or projModel == "二次回归+阻尼" or isKal
+phiEff = usePhi ? dampPhi : 1.0
+
+atrBand = ta.atr(bandAtrLen)
+
+// 斜率标签配色：按「预测期末位移 vs 波动」分档，而不是套用均线自身的颜色
+// 位移 = |斜率| × 投影根数；不足半个 ATR 视为走平（灰），否则按方向给多空色
+f_slopeCol(float s) =>
+    math.abs(s) * projLen < 0.5 * atrBand ? color.new(#787B86, 0)
+     : s > 0 ? color.new(#089981, 0) : color.new(#F23645, 0)
+
+// ── 有效步长 τ：把 φ 阻尼折算成等效时间，τ(∞) = φ/(1-φ) ──
+tauOf(int h, float phi) =>
+    phi >= 0.9999 ? 1.0 * h : phi * (1.0 - math.pow(phi, h)) / (1.0 - phi)
+
+// ── 对数域换算：拟合与预测都在工作域完成，绘制前再换回价格 ──
+toW(float v) =>
+    useLog ? math.log(math.max(v, 1e-10)) : v
+toD(float v) =>
+    useLog ? math.exp(v) : v
+toDArr(array<float> a) =>
+    array<float> out = array.new<float>()
+    int nA = array.size(a)
+    // 必须判空：Pine 的 for 在 to < from 时倒序迭代，空数组会越界（见坑位 19）
+    if nA > 0
+        for j = 0 to nA - 1
+            array.push(out, toD(array.get(a, j)))
+    out
+
+// 工作域斜率换回价格单位（log 域需乘当前价，近似为每根K线的价格位移）
+slopeToDisp(float s) =>
+    useLog ? s * close : s
+
+// 工作域波动尺度：log 域用相对波动，价格域直接用 ATR
+atrW = useLog ? atrBand / close : atrBand
+
+// ── 卡尔曼一步：预测 → 更新。斜率按 φ 做 AR(1) 衰减，等价于阻尼趋势 ──
+kStep(KSt st, float z, float qL, float qS, float r, float phi) =>
+    float lp   = st.lvl + phi * st.slp
+    float sp   = phi * st.slp
+    float p00p = st.p00 + 2.0 * phi * st.p01 + phi * phi * st.p11 + qL
+    float p01p = phi * st.p01 + phi * phi * st.p11
+    float p11p = phi * phi * st.p11 + qS
+    float s    = p00p + r
+    float k0   = s > 0 ? p00p / s : 0.0
+    float k1   = s > 0 ? p01p / s : 0.0
+    float inn  = z - lp
+    KSt.new(lvl = lp + k0 * inn, slp = sp + k1 * inn,
+         p00 = (1.0 - k0) * p00p, p01 = (1.0 - k0) * p01p, p11 = p11p - k1 * p01p)
+
+// 协方差初值：给一个宽松先验，几根K线后即收敛
+kInit(float z) =>
+    KSt.new(lvl = z, slp = 0.0, p00 = 0.01, p01 = 0.0, p11 = 0.001)
+
+// 噪声尺度随品种波动自适应，换标的不用重调
+kR  = math.pow(kalNoise * atrW, 2)
+kQL = kR * 0.09
+kQS = kR * kalSlope * kalSlope
+
+// ── 卡尔曼状态：每根K线都要递推，不受 barstate 门控 ──
+// 滤波器内部 phi 固定为 1（纯局部线性趋势）：实测 phi=0.97 会把趋势中的斜率估计压低约 20%，
+// 阻尼只应作用于「预测」，不该污染「估计」。phi=1 下 p11 仍收敛到稳态，不会发散。
+var KSt k5   = KSt.new(lvl = na, slp = 0.0, p00 = 0.01, p01 = 0.0, p11 = 0.001)
+var KSt k52  = KSt.new(lvl = na, slp = 0.0, p00 = 0.01, p01 = 0.0, p11 = 0.001)
+var KSt k200 = KSt.new(lvl = na, slp = 0.0, p00 = 0.01, p01 = 0.0, p11 = 0.001)
+var KSt kEMA = KSt.new(lvl = na, slp = 0.0, p00 = 0.01, p01 = 0.0, p11 = 0.001)
+
+if not na(toW(ma5)) and not na(kR)
+    if na(k5.lvl)
+        k5 := kInit(toW(ma5))
+    else
+        k5 := kStep(k5, toW(ma5), kQL, kQS, kR, 1.0)
+
+if not na(toW(maFast)) and not na(kR)
+    if na(k52.lvl)
+        k52 := kInit(toW(maFast))
+    else
+        k52 := kStep(k52, toW(maFast), kQL, kQS, kR, 1.0)
+
+if not na(toW(maSlow)) and not na(kR)
+    if na(k200.lvl)
+        k200 := kInit(toW(maSlow))
+    else
+        k200 := kStep(k200, toW(maSlow), kQL, kQS, kR, 1.0)
+
+if not na(toW(ema200)) and not na(kR)
+    if na(kEMA.lvl)
+        kEMA := kInit(toW(ema200))
+    else
+        kEMA := kStep(kEMA, toW(ema200), kQL, kQS, kR, 1.0)
+
+// ── 居中最小二乘：x 取对称整数使奇次项和为 0，正规方程对角化 ──
+//    go 为假时只跑一次循环，避免在全部历史 K 线上重复 O(n) 计算
+//    返回 [斜率 b, 二次项 c, 残差平方和 SSE, Σx², Σx⁴-(Σx²)²/n, x 末位]
+fitStats(float src, int n, bool go) =>
+    float s2   = 0.0
+    float s4   = 0.0
+    float sy   = 0.0
+    float sxy  = 0.0
+    float sx2y = 0.0
+    float sy2  = 0.0
+    float ctr  = (n - 1) / 2.0
+    int   hi   = go ? n - 1 : 0
+    for i = 0 to hi
+        // src[0] 是当前 K 线，故取 x = ctr - i，使 x 增大 = 时间向前
+        float x  = ctr - i
+        float yv = src[i]
+        float x2 = x * x
+        s2   += x2
+        s4   += x2 * x2
+        sy   += yv
+        sxy  += x * yv
+        sx2y += x2 * yv
+        sy2  += yv * yv
+    float nf    = n
+    float syyc  = sy2 - sy * sy / nf
+    float sx2yc = sx2y - sy * s2 / nf
+    float den   = s4 - s2 * s2 / nf
+    float b     = s2 > 0 ? sxy / s2 : 0.0
+    float c     = den > 0 ? sx2yc / den : 0.0
+    // 线性与二次的残差分别计算，按当前模型取用，保证 SSE 与自由度匹配
+    float sseL  = math.max(syyc - b * sxy, 0.0)
+    float sseQ  = math.max(sseL - c * sx2yc, 0.0)
+    float sse   = isQuad ? sseQ : sseL
+    [b, c, sse, s2, den, ctr]
+
+// ── 回归预测区间半宽 ──
+predHalf(float sig, float x, float nf, float s2, float den, bool quad, float kk) =>
+    float v = 1.0 + 1.0 / nf + x * x / s2
+    if quad and den > 0
+        float x2 = x * x
+        v += x2 * x2 / den
+    kk * sig * math.sqrt(v)
+
+// ── 折线段 / 标签清理（Vela 兼容：索引遍历 + array.clear，不依赖 array.pop 的泛型返回）──
+clearSegs(array<line> arr) =>
+    int n = array.size(arr)
+    if n > 0
+        for i = n - 1 to 0
+            line.delete(array.get(arr, i))
+        array.clear(arr)
+    array.size(arr)
+
+clearLbls(array<label> arr) =>
+    int n = array.size(arr)
+    if n > 0
+        for i = n - 1 to 0
+            label.delete(array.get(arr, i))
+        array.clear(arr)
+    array.size(arr)
+
+// ── 折线段绘制（Vela / PineTS 兼容版）──
+// 与原版的关键差异：不再「已有则只改坐标」，而是每轮先删后建。
+// 原因：PineTS 在实时重算时会回收上一轮创建的绘图对象，但 var 数组里的句柄仍指向旧对象；
+//       原版的 array.size(arr) == need 会把这种情况误判成「已经画好了」，于是跳过 line.new，
+//       只对已失效的句柄调用 set_xy / set_color / set_style —— 表现为线闪一下后消失。
+//       另外 set_* 系列在 PineTS 中的实现完整度也不如 TradingView，整段绕开最稳。
+// fadeAdd = 远端额外增加的透明度（0 = 不渐变）。误差带用它做「越远越不确定、越淡」
+drawSegs(array<line> arr, array<float> ys, array<int> offs, color col, int w, string st, int fadeAdd) =>
+    clearSegs(arr)
+    int need = array.size(offs) - 1
+    if need > 0
+        float baseT = color.t(col)
+        for i = 0 to need - 1
+            int   x1 = bar_index + array.get(offs, i)
+            int   x2 = bar_index + array.get(offs, i + 1)
+            float y1 = array.get(ys, i)
+            float y2 = array.get(ys, i + 1)
+            int   tA = fadeAdd > 0 and need > 1 ? int(math.round(fadeAdd * i / (need - 1.0))) : 0
+            // color.t() 返回 series float，color.new() 的透明度要 int，必须显式转换
+            color ci = color.new(col, int(math.min(100.0, baseT + tA)))
+            array.push(arr, line.new(x1, y1, x2, y2, color = ci, width = w, style = st))
+    array.size(arr)
+
+// ── 采样点：把 projLen 根切成 projSeg 段（段数不超过 K 线数，避免零长线段）──
+buildOffs(int plen, int segs) =>
+    int sg = math.min(segs, plen)
+    array<int> out = array.new<int>()
+    for j = 0 to sg
+        array.push(out, int(math.round(j * plen / (1.0 * sg))))
+    out
+
+// ── 预测路径采样（工作域）。kSlp 为卡尔曼斜率，仅 isKal 时参与 ──
+buildYs(float ma, float b, float c, float xLast, float kSlp, array<int> offs) =>
+    float base = toW(ma)
+    float dCap = projMaxAtr > 0 ? projMaxAtr * atrW : 1e10
+    array<float> path = array.new<float>()
+    array.push(path, base)
+    for h = 1 to projLen
+        float tau = tauOf(h, phiEff)
+        float xh  = xLast + tau
+        float d   = isKal ? kSlp * tau : b * tau + (isQuad ? c * (xh * xh - xLast * xLast) : 0.0)
+        // 幅度钳制：极端斜率下投影线会飞出可视区，视觉上等同于「没有绘制」
+        d := math.max(-dCap, math.min(dCap, d))
+        array.push(path, base + d)
+    array<float> out = array.new<float>()
+    for j = 0 to array.size(offs) - 1
+        array.push(out, array.get(path, array.get(offs, j)))
+    out
+
+// ── 误差带采样（工作域）。带型由 bandMode 显式决定，与预测模型互不干扰 ──
+buildBandYs(array<float> ys, float xLast, float sse, float s2, float den, KSt st, array<int> offs, int sgn) =>
+    int   kFit = isQuad ? 3 : 2
+    float sig  = slopeWin > kFit ? math.sqrt(math.max(sse, 0.0) / (slopeWin - kFit)) : 0.0
+    array<float> out = array.new<float>()
+    for j = 0 to array.size(offs) - 1
+        int   off = array.get(offs, j)
+        float hw  = na
+        if bandMode == "Kalman 协方差"
+            float tau = tauOf(off, phiEff)
+            float v   = st.p00 + 2.0 * tau * st.p01 + tau * tau * st.p11 + off * kQL
+            hw := bandK * math.sqrt(math.max(v, 0.0))
+        else if bandMode == "回归预测区间"
+            hw := predHalf(sig, xLast + tauOf(off, phiEff), 1.0 * slopeWin, s2, den, isQuad, bandK)
+        else
+            hw := atrW * math.sqrt(math.max(off, 1)) * bandK
+        array.push(out, array.get(ys, j) + sgn * hw)
+    out
+
+// ── 斜率标签（Vela 兼容：每轮重建，不调用 label.set_xy / set_text / set_textcolor）──
+mkTag(label id, float yv, string txt, color col) =>
+    if not na(id)
+        label.delete(id)
+    label.new(bar_index + projLen, yv, txt, style = label.style_label_left,
+         color = color.new(col, 88), textcolor = col, size = size.small)
+
+// ── 对象句柄 ──
+var array<line> ln5M   = array.new<line>()
+var array<line> ln5U   = array.new<line>()
+var array<line> ln5D   = array.new<line>()
+var label       lb5    = na
+var array<line> ln52M  = array.new<line>()
+var array<line> ln52U  = array.new<line>()
+var array<line> ln52D  = array.new<line>()
+var label       lb52   = na
+var array<line> ln200M = array.new<line>()
+var array<line> ln200U = array.new<line>()
+var array<line> ln200D = array.new<line>()
+var label       lb200  = na
+var array<line> lnEMAM = array.new<line>()
+var array<line> lnEMAU = array.new<line>()
+var array<line> lnEMAD = array.new<line>()
+var label       lbEMA  = na
+
+var float gS5   = 0.0
+var float gS52  = 0.0
+var float gS200 = 0.0
+var float gSEMA = 0.0
+
+bool onLast = showMA and barstate.islast
+
+// 统计量在全局作用域解构，go = barstate.islast 使历史 K 线只跑一次空循环
+// 拟合统一在工作域（log 或价格）进行
+[b5,   c5,   sse5,   sq5,   den5,   xl5]   = fitStats(toW(ma5),    slopeWin, barstate.islast)
+[b52,  c52,  sse52,  sq52,  den52,  xl52]  = fitStats(toW(maFast), slopeWin, barstate.islast)
+[b200, c200, sse200, sq200, den200, xl200] = fitStats(toW(maSlow), slopeWin, barstate.islast)
+[bEMA, cEMA, sseEMA, sqEMA, denEMA, xlEMA] = fitStats(toW(ema200), slopeWin, barstate.islast)
+
+// ── 二次项显著性：t = |c| / se(c)，se(c) = σ/√den，σ² = SSE/(n-3) ──
+// SSE 为 0（完美拟合）时 se=0，视为显著
+curvT(float c, float sse, float den) =>
+    float se = (slopeWin > 3 and den > 0) ? math.sqrt(math.max(sse, 0.0) / (slopeWin - 3)) / math.sqrt(den) : 0.0
+    se > 0 ? math.abs(c) / se : 999.0
+
+float t5   = curvT(c5,   sse5,   den5)
+float t52  = curvT(c52,  sse52,  den52)
+float t200 = curvT(c200, sse200, den200)
+float tEMA = curvT(cEMA, sseEMA, denEMA)
+
+// 曲率不显著则置零，退回直线；筛选关闭时原样使用
+float cE5   = (isQuad and quadGate and t5   < quadT) ? 0.0 : c5
+float cE52  = (isQuad and quadGate and t52  < quadT) ? 0.0 : c52
+float cE200 = (isQuad and quadGate and t200 < quadT) ? 0.0 : c200
+float cEEMA = (isQuad and quadGate and tEMA < quadT) ? 0.0 : cEMA
+
+// 当前（x 末位处）的瞬时斜率：二次项对斜率有贡献；Kalman 模型直接取滤波器斜率
+gS5   := isKal ? slopeToDisp(k5.slp)   : slopeToDisp(b5   + 2.0 * cE5   * xl5)
+gS52  := isKal ? slopeToDisp(k52.slp)  : slopeToDisp(b52  + 2.0 * cE52  * xl52)
+gS200 := isKal ? slopeToDisp(k200.slp) : slopeToDisp(b200 + 2.0 * cE200 * xl200)
+gSEMA := isKal ? slopeToDisp(kEMA.slp) : slopeToDisp(bEMA + 2.0 * cEEMA * xlEMA)
+
+// 阻尼开启时，把等效视界一并标在斜率标签上，避免"预测线提前压平"的困惑
+string tagSuf = usePhi ? " ·视界 " + str.tostring(tauOf(projLen, phiEff), "#.#") + "根" : ""
+
+if onLast
+    array<int> offs = buildOffs(projLen, projSeg)
+
+    // ── 5 周期 ──
+    if proj5
+        array<float> yW = buildYs(ma5, b5, cE5, xl5, k5.slp, offs)
+        drawSegs(ln5M, toDArr(yW), offs, color.new(colFast5, projTransp), 2, line.style_dashed, 0)
+        if bandMode == "关闭"
+            clearSegs(ln5U)
+            clearSegs(ln5D)
+        else
+            drawSegs(ln5U, toDArr(buildBandYs(yW, xl5, sse5, sq5, den5, k5, offs,  1)), offs, color.new(colFast5, 72), 1, line.style_dotted, 18)
+            drawSegs(ln5D, toDArr(buildBandYs(yW, xl5, sse5, sq5, den5, k5, offs, -1)), offs, color.new(colFast5, 72), 1, line.style_dotted, 18)
+        if showSlopeTag
+            lb5 := mkTag(lb5, toD(array.get(yW, array.size(yW) - 1)), "斜率 " + str.tostring(gS5, format.mintick) + "/根" + tagSuf, f_slopeCol(gS5))
+        else if not na(lb5)
+            label.delete(lb5)
+            lb5 := na
+    else
+        clearSegs(ln5M)
+        clearSegs(ln5U)
+        clearSegs(ln5D)
+        if not na(lb5)
+            label.delete(lb5)
+            lb5 := na
+
+    // ── 52 周期 ──
+    if proj52
+        array<float> yW = buildYs(maFast, b52, cE52, xl52, k52.slp, offs)
+        drawSegs(ln52M, toDArr(yW), offs, color.new(colFast, projTransp), 2, line.style_dashed, 0)
+        if bandMode == "关闭"
+            clearSegs(ln52U)
+            clearSegs(ln52D)
+        else
+            drawSegs(ln52U, toDArr(buildBandYs(yW, xl52, sse52, sq52, den52, k52, offs,  1)), offs, color.new(colFast, 72), 1, line.style_dotted, 18)
+            drawSegs(ln52D, toDArr(buildBandYs(yW, xl52, sse52, sq52, den52, k52, offs, -1)), offs, color.new(colFast, 72), 1, line.style_dotted, 18)
+        if showSlopeTag
+            lb52 := mkTag(lb52, toD(array.get(yW, array.size(yW) - 1)), "斜率 " + str.tostring(gS52, format.mintick) + "/根" + tagSuf, f_slopeCol(gS52))
+        else if not na(lb52)
+            label.delete(lb52)
+            lb52 := na
+    else
+        clearSegs(ln52M)
+        clearSegs(ln52U)
+        clearSegs(ln52D)
+        if not na(lb52)
+            label.delete(lb52)
+            lb52 := na
+
+    // ── 200 周期 ──
+    if proj200
+        array<float> yW = buildYs(maSlow, b200, cE200, xl200, k200.slp, offs)
+        drawSegs(ln200M, toDArr(yW), offs, color.new(colSlow, projTransp), 2, line.style_dashed, 0)
+        if bandMode == "关闭"
+            clearSegs(ln200U)
+            clearSegs(ln200D)
+        else
+            drawSegs(ln200U, toDArr(buildBandYs(yW, xl200, sse200, sq200, den200, k200, offs,  1)), offs, color.new(colSlow, 72), 1, line.style_dotted, 18)
+            drawSegs(ln200D, toDArr(buildBandYs(yW, xl200, sse200, sq200, den200, k200, offs, -1)), offs, color.new(colSlow, 72), 1, line.style_dotted, 18)
+        if showSlopeTag
+            lb200 := mkTag(lb200, toD(array.get(yW, array.size(yW) - 1)), "斜率 " + str.tostring(gS200, format.mintick) + "/根" + tagSuf, f_slopeCol(gS200))
+        else if not na(lb200)
+            label.delete(lb200)
+            lb200 := na
+    else
+        clearSegs(ln200M)
+        clearSegs(ln200U)
+        clearSegs(ln200D)
+        if not na(lb200)
+            label.delete(lb200)
+            lb200 := na
+
+// ── EMA200 基准线外推：独立于 ① 组，只受「显示 EMA 200」和 EMA200 勾选框控制 ──
+//    放在 if onLast 之外，是因为 onLast 被 showMA 门控；关掉 ① 组均线不应连带关掉 EMA200 的预测
+if showEMA200 and not na(ema200) and barstate.islast
+    array<int> offsE = buildOffs(projLen, projSeg)
+    if projEMA
+        array<float> yWE = buildYs(ema200, bEMA, cEEMA, xlEMA, kEMA.slp, offsE)
+        drawSegs(lnEMAM, toDArr(yWE), offsE, color.new(colEMA200, projTransp), 2, line.style_dashed, 0)
+        if bandMode == "关闭"
+            clearSegs(lnEMAU)
+            clearSegs(lnEMAD)
+        else
+            drawSegs(lnEMAU, toDArr(buildBandYs(yWE, xlEMA, sseEMA, sqEMA, denEMA, kEMA, offsE,  1)), offsE, color.new(colEMA200, 72), 1, line.style_dotted, 18)
+            drawSegs(lnEMAD, toDArr(buildBandYs(yWE, xlEMA, sseEMA, sqEMA, denEMA, kEMA, offsE, -1)), offsE, color.new(colEMA200, 72), 1, line.style_dotted, 18)
+        if showSlopeTag
+            lbEMA := mkTag(lbEMA, toD(array.get(yWE, array.size(yWE) - 1)), "斜率 " + str.tostring(gSEMA, format.mintick) + "/根" + tagSuf, f_slopeCol(gSEMA))
+        else if not na(lbEMA)
+            label.delete(lbEMA)
+            lbEMA := na
+    else
+        clearSegs(lnEMAM)
+        clearSegs(lnEMAU)
+        clearSegs(lnEMAD)
+        if not na(lbEMA)
+            label.delete(lbEMA)
+            lbEMA := na
+
+// ───────────────────────────────────────────────────────────────────────────────
+//  ③ FVG 参数
+// ───────────────────────────────────────────────────────────────────────────────
+gFVG = "③ FVG 公允价值缺口"
+
+showBull   = input.bool(true,  "显示看涨 FVG",                                  group = gFVG)
+showBear   = input.bool(true,  "显示看跌 FVG",                                  group = gFVG)
+colBull    = input.color(#089981, "看涨颜色",                                   group = gFVG)
+colBear    = input.color(#F23645, "看跌颜色",                                   group = gFVG)
+transp     = input.int(82,     "填充透明度", minval = 0, maxval = 100,          group = gFVG)
+minAtrMult = input.float(0.0,  "最小缺口 (× ATR，0 = 不过滤)", minval = 0, step = 0.1,
+     tooltip = "过滤掉过小的缺口。0.2~0.5 可只保留明显的失衡区", group = gFVG)
+atrLen     = input.int(14,     "ATR 周期", minval = 1,                          group = gFVG)
+maxBoxes   = input.int(20,     "最多保留缺口数量", minval = 1, maxval = 200,    group = gFVG,
+     tooltip = "FIB 按「最近 N 个看涨 + N 个看跌」选样，可选项全部来自这里的缺口池。\n池子太小（例如 10）时，某一侧常常凑不够 N 个，FIB 就画不满。默认 20 留足余量。")
+mitigMode  = input.string("Full Fill (完全回补)", "失效判定", options = ["Touch (影线触及)", "50% CE", "Full Fill (完全回补)"],
+     tooltip = "Touch: 价格影线进入缺口即失效\n50% CE: 触及缺口中线(Consequent Encroachment)才失效\nFull Fill: 完全回补缺口才失效",
+     group = gFVG)
+keepMitig  = input.bool(false, "失效后保留（灰色淡化）",                        group = gFVG)
+extendRight= input.bool(true,  "延伸至当前K线",                                 group = gFVG)
+extendBars = input.int(0,      "额外向右延伸K线数", minval = 0, maxval = 500,   group = gFVG)
+showText   = input.bool(true,  "显示缺口幅度文字（%）",                           group = gFVG,
+     tooltip = "在缺口盒子中央显示「缺口高度 ÷ 下沿」的百分比，用来快速判断这个缺口有多大。\n原来这里显示的是固定的 FVG 三个字母，没有信息量。")
+fadeAge    = input.bool(true,  "按年龄淡化老缺口",                               group = gFVG,
+     tooltip = "缺口框和边框的透明度随「形成至今的K线数」线性增加，越老越淡。\n" +
+          "解决的是：20 个缺口全部延伸到当前K线时会叠成一片横向条纹，\n" +
+          "新缺口和老缺口视觉权重完全一样，看不出哪个还值得关注。\n" +
+          "只淡化填充和边框，缺口位置本身不变，仍可作为水平参考位。")
+fadeSpan   = input.int(80,     "淡化到最浅所需K线数", minval = 10, maxval = 1000, group = gFVG,
+     tooltip = "形成后经过这么多根 K 线，淡化达到最大值（fadeMax）。\n数值越小，老缺口退得越快。")
+fadeMax    = input.int(12,     "最大额外透明度", minval = 0, maxval = 40,         group = gFVG,
+     tooltip = "淡化到最老时，在「填充透明度」基础上额外增加的透明度。\n默认 12：填充 82 → 94，边框 40 → 52。\n设为 0 等于关闭淡化效果。")
+
+// ───────────────────────────────────────────────────────────────────────────────
+//  ③b FVG 斐波那契回撤参数
+// ───────────────────────────────────────────────────────────────────────────────
+gFib = "③b FVG 斐波那契回撤"
+
+showFib    = input.bool(true,  "启用 FVG 斐波那契回撤",                          group = gFib,
+     tooltip = "在「最近的看涨 N 个 + 看跌 N 个、且尚未失效的 FVG」上自动绘制回撤位。\n0 = 近端（价格首先触及的一侧），1 = 远端。")
+fibCount   = input.int(3,      "每侧标注数量（看涨 / 看跌各 N 个）", minval = 1, maxval = 8, group = gFib,
+     tooltip = "按「形成时间最新」取，不按缺口大小取。\n默认 3 → 看涨 3 个 + 看跌 3 个，共 6 个。\n某侧活着的缺口不足 N 个时，只画现有的那几个。")
+fibLevels  = input.string("0, 0.618, 1", "回撤位（逗号分隔，取值 0~1）",           group = gFib,
+     tooltip = "例：0, 0.5, 0.618, 1\n最多解析 6 个；超出 0~1 或无法解析的值会被静默忽略。\n" +
+          "注意：0 与 1 正好是缺口盒子的下沿 / 上沿，画线是重复的（见下一项）。")
+fibSkipEdge= input.bool(true,  "0 / 1 位不画线（与缺口边框重合，只留标签）",        group = gFib,
+     tooltip = "0 位和 1 位在数学上就等于缺口的上下沿，盒子边框已经画出来了。\n" +
+          "开启后这两条线不再重复绘制，只保留右侧价格标签。\n" +
+          "6 个缺口时可少画 12 条虚线，图面噪声明显下降，信息一点不丢。")
+fibLblMode = input.string("仅 0.618 + 强调缺口全显示", "标签密度",
+     options = ["全部位", "仅 0.618 + 强调缺口全显示", "仅 0.618"],                group = gFib,
+     tooltip = "6 个缺口 × 3 个位 = 18 个标签挤在右侧会互相压字，这项用来降密度。\n" +
+          "全部位：每个位都带价格标签，缺口价位接近时会重叠。\n" +
+          "仅 0.618 + 强调缺口全显示：普通缺口只标 0.618，强调缺口保留 0/0.618/1 三个。\n" +
+          "仅 0.618：所有缺口都只标 0.618，最干净。\n" +
+          "0 和 1 的价位本来就等于盒子上下沿，需要精确值时把鼠标放到盒子上即可。")
+fibAnchor  = input.string("镜像（0 = 近端）", "回撤方向",
+     options = ["镜像（0 = 近端）", "固定 0 = 底 / 1 = 顶"],                       group = gFib,
+     tooltip = "镜像：看跌缺口 0 在下沿、1 在上沿；看涨缺口 0 在上沿、1 在下沿（两侧对称）。\n固定：所有缺口一律 0 在下沿、1 在上沿。")
+fibLookback= input.int(0,      "候选范围（最近 N 根内形成，0 = 不限）", minval = 0, maxval = 5000, group = gFib)
+fibCol     = input.color(#787B86, "线条 / 文字颜色",                              group = gFib)
+fibColHi   = input.color(#FF6D00, "最大缺口的强调颜色",                            group = gFib,
+     tooltip = "所选缺口里「高度最大」的那一个（全局只挑一个），线条与文字改用此颜色。")
+fibWidth   = input.int(1,      "线宽", minval = 1, maxval = 4,                    group = gFib)
+fibDashed  = input.bool(true,  "虚线",                                           group = gFib)
+fibLblOff  = input.int(1,      "标签右侧偏移（K线数）", minval = 0, maxval = 50,    group = gFib)
+
+// ───────────────────────────────────────────────────────────────────────────────
+//  ④ 多因子过滤（MACD 内部计算，不在本图绘制）
+// ───────────────────────────────────────────────────────────────────────────────
+gFilter = "④ 过滤与警报"
+
+fvgFilter = input.string("关闭", "FVG 均线趋势过滤", options = ["关闭", "价格在慢线上方/下方", "快慢线多头/空头排列", "短快线在快线上方/下方"],
+     tooltip = "仅保留与均线趋势方向一致的缺口", group = gFilter)
+useMacdFilter = input.bool(false, "FVG + MACD 过滤（柱状同向）", group = gFilter,
+     tooltip = "看涨缺口要求 MACD 柱 > 0，看跌缺口要求 MACD 柱 < 0。参数与副图脚本保持一致。")
+
+macdFastF = input.int(6,  "MACD 快线", minval = 1, group = gFilter, inline = "macdF")
+macdSlowF = input.int(13, "慢线",      minval = 1, group = gFilter, inline = "macdF")
+macdSigF  = input.int(5,  "信号线",    minval = 1, group = gFilter, inline = "macdF")
+
+confirmOnly = input.bool(true,  "仅收盘确认（不重绘）", group = gFilter)
+alertNew    = input.bool(true,  "缺口形成警报",        group = gFilter)
+alertMitig  = input.bool(false, "缺口失效警报",        group = gFilter)
+
+gPanel = "⑤ 信息面板"
+showPanel = input.bool(true, "显示状态面板", group = gPanel)
+
+// 内部计算（供过滤与面板使用，不绘制）
+[macdF, sigF, histF] = ta.macd(close, macdFastF, macdSlowF, macdSigF)
+
+maBullOk = switch fvgFilter
+    "关闭"                       => true
+    "价格在慢线上方/下方"        => close > maSlow
+    "快慢线多头/空头排列"        => maFast > maSlow
+    "短快线在快线上方/下方"      => ma5 > maFast
+    => true
+
+maBearOk = switch fvgFilter
+    "关闭"                       => true
+    "价格在慢线上方/下方"        => close < maSlow
+    "快慢线多头/空头排列"        => maFast < maSlow
+    "短快线在快线上方/下方"      => ma5 < maFast
+    => true
+
+macdBullOk = not useMacdFilter or histF > 0
+macdBearOk = not useMacdFilter or histF < 0
+
+bullOk = maBullOk and macdBullOk
+bearOk = maBearOk and macdBearOk
+
+// ───────────────────────────────────────────────────────────────────────────────
+//  ⑤ FVG 识别
+// ───────────────────────────────────────────────────────────────────────────────
+atrVal = ta.atr(atrLen)
+minGap = minAtrMult * atrVal
+
+bullSize = low  - high[2]
+bearSize = low[2] - high
+
+allow = not confirmOnly or barstate.isconfirmed
+
+bullFVG = allow and showBull and low  > high[2] and bullSize >= minGap and bullOk
+bearFVG = allow and showBear and high < low[2]  and bearSize >= minGap and bearOk
+
+var array<FVG> fvgs = array.new<FVG>()
+
+if bullFVG
+    b = box.new(bar_index - 2, low, bar_index, high[2],
+         border_color = color.new(colBull, 40), border_width = 1,
+         bgcolor      = color.new(colBull, transp),
+         text         = showText ? str.tostring((low - high[2]) / high[2] * 100, "#.#") + "%" : "",
+         text_color   = color.new(colBull, 0), text_size = size.tiny,
+         text_halign  = text.align_center, text_valign = text.align_center)
+    array.push(fvgs, FVG.new(bx = b, top = low, bot = high[2], bull = true, dead = false, startBar = bar_index))
+
+if bearFVG
+    b = box.new(bar_index - 2, low[2], bar_index, high,
+         border_color = color.new(colBear, 40), border_width = 1,
+         bgcolor      = color.new(colBear, transp),
+         text         = showText ? str.tostring((low[2] - high) / high * 100, "#.#") + "%" : "",
+         text_color   = color.new(colBear, 0), text_size = size.tiny,
+         text_halign  = text.align_center, text_valign = text.align_center)
+    array.push(fvgs, FVG.new(bx = b, top = low[2], bot = high, bull = false, dead = false, startBar = bar_index))
+
+while array.size(fvgs) > maxBoxes
+    old = array.shift(fvgs)
+    box.delete(old.bx)
+
+// ───────────────────────────────────────────────────────────────────────────────
+//  ⑥ 失效跟踪
+// ───────────────────────────────────────────────────────────────────────────────
+if barstate.isconfirmed and array.size(fvgs) > 0
+    for i = array.size(fvgs) - 1 to 0
+        FVG f = array.get(fvgs, i)
+        if not f.dead and bar_index > f.startBar
+            float midLvl = (f.top + f.bot) / 2.0
+            bool hit = switch mitigMode
+                "Touch (影线触及)"     => f.bull ? low  <= f.top : high >= f.bot
+                "50% CE"               => f.bull ? low  <= midLvl : high >= midLvl
+                "Full Fill (完全回补)" => f.bull ? low  <= f.bot : high >= f.top
+                => false
+            if hit
+                f.dead := true
+                if keepMitig
+                    box.set_bgcolor(f.bx, color.new(color.gray, 93))
+                    box.set_border_color(f.bx, color.new(color.gray, 65))
+                    box.set_right(f.bx, bar_index)
+                else
+                    box.delete(f.bx)
+                    array.remove(fvgs, i)
+                if alertMitig
+                    alert((f.bull ? "看涨" : "看跌") + " FVG 已失效  |  " + syminfo.ticker + "  " + timeframe.period,
+                         alert.freq_once_per_bar_close)
+
+// ───────────────────────────────────────────────────────────────────────────────
+//  ⑦ 缺口向右延伸 + 按年龄淡化
+//     老缺口与当前价的关系已经弱化，视觉上应当退到背景；新缺口保持清晰
+// ───────────────────────────────────────────────────────────────────────────────
+if array.size(fvgs) > 0
+    for i = 0 to array.size(fvgs) - 1
+        FVG f = array.get(fvgs, i)
+        if not f.dead
+            if extendRight
+                box.set_right(f.bx, bar_index + extendBars)
+            if fadeAge
+                int   age  = bar_index - f.startBar
+                int   fade = int(math.min(fadeMax, age * 1.0 / fadeSpan * fadeMax))
+                color fc   = f.bull ? colBull : colBear
+                box.set_bgcolor(f.bx,     color.new(fc, math.min(100, transp + fade)))
+                box.set_border_color(f.bx, color.new(fc, math.min(100, 40 + fade)))
+
+// ───────────────────────────────────────────────────────────────────────────────
+//  ⑦b FVG 斐波那契回撤（最近看涨 N 个 + 看跌 N 个，仅未失效）
+//     0 = 近端（价格首先触及的一侧）  1 = 远端
+//     镜像模式：看跌缺口 0 在下沿 / 1 在上沿；看涨缺口 0 在上沿 / 1 在下沿
+//     所选集合中缺口高度最大者用强调色（fibColHi），全局只挑一个
+//     只在最后一根 K 线绘制；用扁平数组管理对象，不依赖 UDT 嵌套数组
+// ───────────────────────────────────────────────────────────────────────────────
+f_parseLvls(string s) =>
+    array<float>  out   = array.new<float>()
+    array<string> parts = str.split(s, ",")
+    int szp = array.size(parts)
+    int n   = szp > 6 ? 6 : szp
+    if n > 0
+        for i = 0 to n - 1
+            string p = str.replace_all(array.get(parts, i), " ", "")
+            float  v = str.tonumber(p)
+            if not na(v) and v >= 0 and v <= 1
+                array.push(out, v)
+    out
+
+var array<int>   fibBars  = array.new<int>()
+var array<line>  fibLines = array.new<line>()
+var array<label> fibLbls  = array.new<label>()
+
+if showFib and barstate.islast
+    array<float> lv = f_parseLvls(fibLevels)
+    int          nl = array.size(lv)
+    int          nf = array.size(fvgs)
+
+    // —— 候选：从最新往回扫，看涨取最近 N 个、看跌取最近 N 个 ——
+    array<int> pick = array.new<int>()
+    int nBull = 0
+    int nBear = 0
+    if nf > 0
+        for i = nf - 1 to 0
+            FVG  f     = array.get(fvgs, i)
+            bool okAge = fibLookback <= 0 or bar_index - f.startBar <= fibLookback
+            if not f.dead and okAge
+                if f.bull and nBull < fibCount
+                    array.push(pick, i)
+                    nBull += 1
+                else if not f.bull and nBear < fibCount
+                    array.push(pick, i)
+                    nBear += 1
+            if nBull >= fibCount and nBear >= fibCount
+                break
+
+    // —— 所选集合里高度最大的那一个（全局只挑一个，用于强调色）——
+    float maxSz  = 0.0
+    int   maxIdx = -1
+    if array.size(pick) > 0
+        for k = 0 to array.size(pick) - 1
+            FVG   fH = array.get(fvgs, array.get(pick, k))
+            float szH = fH.top - fH.bot
+            if szH > maxSz
+                maxSz  := szH
+                maxIdx := k
+
+    // —— Vela/PineTS 兼容：不再做「集合不变则只平移」的增量更新 ——
+    // 原版依赖 line.set_x2 / label.set_x 复用句柄，对象被回收后会静默失效，同样是「闪一下就没」。
+    // 统一走全量重建；TradingView 会在盘中回滚同一根 K 线上重复创建的绘图对象，不会累积。
+    bool same = false
+
+    int xr = bar_index + extendBars
+
+    if not same
+        // 全清后重画
+        clearSegs(fibLines)
+        clearLbls(fibLbls)
+        array.clear(fibBars)
+
+        if nl > 0 and array.size(pick) > 0
+            for k = 0 to array.size(pick) - 1
+                FVG   fB   = array.get(fvgs, array.get(pick, k))
+                float hi   = fB.top
+                float lo   = fB.bot
+                bool  flip = fibAnchor == "固定 0 = 底 / 1 = 顶" ? false : fB.bull
+                // 所选集合里高度最大的那个用强调色
+                color cUse = k == maxIdx ? fibColHi : fibCol
+                for m = 0 to nl - 1
+                    float v = array.get(lv, m)
+                    float y = flip ? hi - v * (hi - lo) : lo + v * (hi - lo)
+                    // 0 / 1 位在数学上等于缺口上下沿，盒子边框已画，默认不重复画线
+                    bool edgeLv = v <= 0.0001 or v >= 0.9999
+                    // 标签密度：0/1 位的标签按模式决定是否输出，避免多个缺口价位接近时压字
+                    bool showLb = fibLblMode == "全部位" or not edgeLv
+                         or (fibLblMode == "仅 0.618 + 强调缺口全显示" and k == maxIdx)
+                    if not (fibSkipEdge and edgeLv)
+                        line ln = line.new(fB.startBar - 2, y, xr, y,
+                             xloc  = xloc.bar_index, color = cUse, width = fibWidth,
+                             style = fibDashed ? line.style_dashed : line.style_solid)
+                        array.push(fibLines, ln)
+                    if showLb
+                        label lb = label.new(xr + fibLblOff, y,
+                             str.tostring(v, "#.###") + " (" + str.tostring(y, format.mintick) + ")",
+                             xloc = xloc.bar_index, style = label.style_label_left,
+                             color = color.new(cUse, 100), textcolor = cUse, size = size.small)
+                        array.push(fibLbls, lb)
+                array.push(fibBars, fB.startBar)
+    // 注：原版的 else 分支（集合不变 → 只 line.set_x2 / label.set_x 平移）已整段移除。
+    // 该分支依赖句柄复用，在 PineTS 下正是「闪一下就没」的根因；改为全量重建后不再需要。
+
+// ───────────────────────────────────────────────────────────────────────────────
+//  ⑧ 警报
+// ───────────────────────────────────────────────────────────────────────────────
+if alertNew and bullFVG
+    alert("看涨 FVG 形成  |  " + syminfo.ticker + "  " + timeframe.period +
+         "  |  上沿 " + str.tostring(low, format.mintick) +
+         "  下沿 " + str.tostring(high[2], format.mintick), alert.freq_once_per_bar_close)
+
+if alertNew and bearFVG
+    alert("看跌 FVG 形成  |  " + syminfo.ticker + "  " + timeframe.period +
+         "  |  上沿 " + str.tostring(low[2], format.mintick) +
+         "  下沿 " + str.tostring(high, format.mintick), alert.freq_once_per_bar_close)
+
+alertcondition(bullFVG, "看涨 FVG 形成", "Bullish FVG formed")
+alertcondition(bearFVG, "看跌 FVG 形成", "Bearish FVG formed")
+alertcondition(goldenX, "52/200 金叉",   "Smoothed MA 52/200 golden cross")
+alertcondition(deathX,  "52/200 死叉",   "Smoothed MA 52/200 death cross")
+alertcondition(x5Up,    "5/52 金叉",     "Smoothed MA 5/52 golden cross")
+alertcondition(x5Dn,    "5/52 死叉",     "Smoothed MA 5/52 death cross")
+
+// ───────────────────────────────────────────────────────────────────────────────
+//  ⑨ 状态面板
+// ───────────────────────────────────────────────────────────────────────────────
+var table pnl = table.new(position.top_right, 2, 9, border_width = 1)
+
+if showPanel and barstate.islast
+    int aliveBull = 0
+    int aliveBear = 0
+    // 最近的支撑 / 阻力：价格下方最近的看涨缺口上沿、上方最近的看跌缺口下沿
+    float supLvl = na
+    float resLvl = na
+    if array.size(fvgs) > 0
+        for i = 0 to array.size(fvgs) - 1
+            FVG f = array.get(fvgs, i)
+            if not f.dead
+                if f.bull
+                    aliveBull += 1
+                    if f.top < close
+                        if na(supLvl)
+                            supLvl := f.top
+                        else if f.top > supLvl
+                            supLvl := f.top
+                else
+                    aliveBear += 1
+                    if f.bot > close
+                        if na(resLvl)
+                            resLvl := f.bot
+                        else if f.bot < resLvl
+                            resLvl := f.bot
+
+    // 趋势一行合并原来「均线趋势 + 三线排列」两行，信息不减、少占一行
+    // 加了独立 EMA200 之后，「200」有歧义，这里显式标注是 SMMA200
+    string arrTxt   = ma5 > maFast and maFast > maSlow ? "多头排列 5>52>200"
+         : ma5 < maFast and maFast < maSlow ? "空头排列 5<52<200" : "均线交错"
+    string trendTxt = arrTxt + " · 价" + (close > maSlow ? ">" : close < maSlow ? "<" : "=") + "SMMA200"
+    color  trendCol = ma5 > maFast and maFast > maSlow ? #089981
+         : ma5 < maFast and maFast < maSlow ? #F23645 : color.gray
+
+    string slopeTxt = ""
+    if proj5
+        slopeTxt := slopeTxt + "5 " + str.tostring(gS5, format.mintick) + "  "
+    if proj52
+        slopeTxt := slopeTxt + "52 " + str.tostring(gS52, format.mintick) + "  "
+    if proj200
+        slopeTxt := slopeTxt + "200 " + str.tostring(gS200, format.mintick) + "  "
+    if projEMA
+        slopeTxt := slopeTxt + "E200 " + str.tostring(gSEMA, format.mintick)
+    if slopeTxt == ""
+        slopeTxt := "未启用"
+
+    string supTxt = na(supLvl) ? "—" : str.tostring(supLvl, format.mintick) + "  (" + str.tostring((supLvl - close) / close * 100, "#.##") + "%)"
+    string resTxt = na(resLvl) ? "—" : str.tostring(resLvl, format.mintick) + "  (+" + str.tostring((resLvl - close) / close * 100, "#.##") + "%)"
+
+    string macdTxt    = histF > 0 ? "柱 > 0（多头动能）" : histF < 0 ? "柱 < 0（空头动能）" : "柱 = 0"
+    color  macdTxtCol = histF > 0 ? #089981 : histF < 0 ? #F23645 : chart.fg_color
+
+    string curvTxt = "—"
+    if isQuad
+        curvTxt := "5 " + str.tostring(t5, "#.#") + "  52 " + str.tostring(t52, "#.#") + "  200 " + str.tostring(t200, "#.#")
+        curvTxt := curvTxt + (quadGate ? "  (阈值 " + str.tostring(quadT, "#.#") + ")" : "  (未筛选)")
+
+    // EMA200 距离：长期基准线最实用的读数——偏离多少、在上方还是下方
+    string emaTxt = "未启用"
+    color  emaCol = chart.fg_color
+    if showEMA200 and not na(ema200)
+        float dPct = (close - ema200) / ema200 * 100
+        emaTxt := str.tostring(ema200, format.mintick) + "  (" + (dPct >= 0 ? "+" : "") + str.tostring(dPct, "#.##") + "%)"
+        emaCol := dPct >= 0 ? #089981 : #F23645
+
+    table.cell(pnl, 0, 0, "状态",       text_color = chart.fg_color, text_size = size.small)
+    table.cell(pnl, 1, 0, "数值",       text_color = chart.fg_color, text_size = size.small)
+    table.cell(pnl, 0, 1, "趋势",       text_color = chart.fg_color, text_size = size.small)
+    table.cell(pnl, 1, 1, trendTxt,     text_color = trendCol,       text_size = size.small)
+    table.cell(pnl, 0, 2, "EMA200",     text_color = chart.fg_color, text_size = size.small)
+    table.cell(pnl, 1, 2, emaTxt,       text_color = emaCol,         text_size = size.small)
+    table.cell(pnl, 0, 3, "外推斜率",   text_color = chart.fg_color, text_size = size.small)
+    table.cell(pnl, 1, 3, slopeTxt,     text_color = chart.fg_color, text_size = size.small)
+    table.cell(pnl, 0, 4, "最近支撑",   text_color = chart.fg_color, text_size = size.small)
+    table.cell(pnl, 1, 4, supTxt,       text_color = #089981,        text_size = size.small)
+    table.cell(pnl, 0, 5, "最近阻力",   text_color = chart.fg_color, text_size = size.small)
+    table.cell(pnl, 1, 5, resTxt,       text_color = #F23645,        text_size = size.small)
+    table.cell(pnl, 0, 6, "MACD",       text_color = chart.fg_color, text_size = size.small)
+    table.cell(pnl, 1, 6, macdTxt,      text_color = macdTxtCol,     text_size = size.small)
+    table.cell(pnl, 0, 7, "活跃 FVG",   text_color = chart.fg_color, text_size = size.small)
+    table.cell(pnl, 1, 7, "多 " + str.tostring(aliveBull) + " / 空 " + str.tostring(aliveBear),
+         text_color = chart.fg_color, text_size = size.small)
+    table.cell(pnl, 0, 8, "曲率 t 值",  text_color = chart.fg_color, text_size = size.small)
+    table.cell(pnl, 1, 8, curvTxt,      text_color = chart.fg_color, text_size = size.small)

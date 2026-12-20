@@ -528,43 +528,6 @@ test('告警：阈值命中后进列表', async (s) => {
   assert(r.rows >= 1, '告警列表没渲染');
 });
 
-test('大图：持仓量叠加（独立副图）', async (s) => {
-  const r = await s.ev(`
-    const big = window.__term.big;
-    if (big.isOpen()) big.close();
-    await new Promise(r=>setTimeout(r,300));
-    big.open('BTCUSDT@f','1m');
-    // 等图表真的建好：跑全量时前面用例多，固定 3.8 秒会不够
-    for (let i = 0; i < 250; i++) {
-      if (big.cell && big.cell.chart && big.cell.bars && big.cell.bars.length > 10) break;
-      await new Promise(r=>setTimeout(r,100));
-    }
-    await new Promise(r=>setTimeout(r,600));
-    const before = big.cell.chart.panes().length;
-    document.querySelector('#bc-oi-btn').click();
-    // 持仓量历史要走代理，单次 2~5 秒（行情抖动时更久），
-    // 固定等 4 秒会偶发误报，这里改成轮询到数据到位为止
-    for (let i = 0; i < 600; i++) {
-      if (big.oiData && big.oiData.length > 10) break;
-      await new Promise(r=>setTimeout(r,50));
-    }
-    const panes = big.cell.chart.panes().length;
-    const rows = big.oiData ? big.oiData.length : 0;
-    const oiPane = big.oiPane();
-    document.querySelector('#bc-oi-btn').click();
-    await new Promise(r=>setTimeout(r,500));
-    const after = big.cell.chart.panes().length;
-    big.close();
-    await new Promise(r=>setTimeout(r,400));
-    return { before, panes, rows, after, oiPane };
-  `);
-  // CVD 默认开着，所以持仓量会落在第 4 格（index 3），不再是固定 pane 2
-  assertEq(r.panes, r.before + 1, `开持仓量后窗格没加一格：${r.before} -> ${r.panes}`);
-  assertEq(r.oiPane, r.panes - 1, '持仓量没落在最后一个窗格：' + r.oiPane);
-  assert(r.rows > 10, '持仓量数据太少（等了 15 秒）：' + r.rows);
-  assertEq(r.after, r.before, '关掉持仓量后窗格没回到原样');
-});
-
 test('K 线：拖到左边缘自动补更早的历史', async (s) => {
   const r = await s.ev(`
     document.querySelector('#tabs button[data-view="grid"]').click();
@@ -769,81 +732,6 @@ test('股票市场细分：菜单与筛选', async (s) => {
     assert(!empty.text.includes('未就绪'), '把筛选空表误报成行情未就绪：' + empty.text);
   }
   assertEq(await s.ev('return window.__term.state.region;'), null, '用例结束没复位 region');
-});
-
-test('大图：CVD 默认打开且数值正确', async (s) => {
-  await s.ev(`document.querySelector('#tabs button[data-view="grid"]').click(); await new Promise(r=>setTimeout(r,500));
-    window.__term.big.open('BTCUSDT@f','5m');
-    // 固定等 4 秒不够稳：CVD 曲线要等 K 线挂载后才建，行情慢的时候会假失败
-    for (let i=0;i<120;i++){
-      const b = window.__term.big;
-      if (b.cvdSeries && b.cell && b.cell.bars && b.cell.bars.length > 10) break;
-      await new Promise(r=>setTimeout(r,100));
-    }
-    // 副图高度是 220ms + 80ms 两段式设的，曲线建好不等于高度落定
-    for (let i=0;i<50;i++){
-      let h = -1;
-      try { h = window.__term.big.cell.chart.panes()[2].getHeight(); } catch (e) { h = -1; }
-      if (h >= 50 && h <= 110) break;
-      await new Promise(r=>setTimeout(r,100));
-    }
-    return 1;`);
-  const r = await s.ev(`
-    const b = window.__term.big;
-    const btn = document.querySelector('#bc-cvd-btn');
-    const bars = (b.cell && b.cell.bars) || [];
-    let cum = 0;
-    for (const x of bars) cum += 2 * x[7] - x[5];
-    let series = null;
-    try { series = b.cvdSeries ? b.cvdSeries.data() : null; } catch (e) { series = null; }
-    let panes = [];
-    try { panes = b.cell.chart.panes().map((p) => (p.getHeight ? p.getHeight() : -1)); } catch (e) { panes = []; }
-    const last = series && series.length ? series[series.length - 1].value : null;
-    return {
-      on: btn.classList.contains('on'),
-      hasSeries: !!b.cvdSeries,
-      bars: bars.length,
-      fields: bars[0] ? bars[0].length : 0,
-      seriesLen: series ? series.length : 0,
-      last, expect: cum,
-      state: window.__term.state.cvd,
-      panes,
-    };
-  `);
-  assert(r.on, 'CVD 按钮默认没打开');
-  assertEq(r.state, true, 'state.cvd 默认不是 true');
-  assert(r.hasSeries, '没有创建 CVD 曲线');
-  assertEq(r.fields, 8, 'K 线没带主动买量（应为 8 个字段）');
-  assert(r.bars > 50, 'K 线太少：' + r.bars);
-  assertEq(r.seriesLen, r.bars, 'CVD 点数与 K 线根数不一致');
-  assert(r.last !== null && Math.abs(r.last - r.expect) < 1e-6,
-    `CVD 末值与手算不符：${r.last} vs ${r.expect}`);
-  // 副图高度：CVD 那一格要压住，别把主图挤没了
-  assert(r.panes.length >= 3, '没有独立的 CVD 副图：' + JSON.stringify(r.panes));
-  assert(r.panes[2] >= 50 && r.panes[2] <= 110, 'CVD 副图高度异常：' + r.panes[2]);
-  assert(r.panes[0] > 280, '主图被压得太小：' + r.panes[0]);
-
-  const off = await s.ev(`
-    document.querySelector('#bc-cvd-btn').click();
-    await new Promise(r=>setTimeout(r,450));
-    const b = window.__term.big;
-    return { on: b.cvdOn, series: !!b.cvdSeries,
-             cls: document.querySelector('#bc-cvd-btn').classList.contains('on'),
-             state: window.__term.state.cvd };
-  `);
-  assert(!off.on && !off.series && !off.cls, '关掉 CVD 后曲线没拆掉');
-  assertEq(off.state, false, '关闭状态没记住');
-
-  const back = await s.ev(`
-    document.querySelector('#bc-cvd-btn').click();
-    await new Promise(r=>setTimeout(r,450));
-    const b = window.__term.big;
-    const ok = { on: b.cvdOn, series: !!b.cvdSeries };
-    b.close();
-    await new Promise(r=>setTimeout(r,500));
-    return ok;
-  `);
-  assert(back.on && back.series, '再打开 CVD 没恢复');
 });
 
 test('最近成交：主动买卖汇总 + 只看大单', async (s) => {
@@ -1186,104 +1074,92 @@ test('详情面板：清空后残留的成交帧不再抛异常', async (s) => {
   assert(back.sym && back.el, '重新选中后详情面板没恢复');
 });
 
-test('指标参数：改 MA/EMA/BOLL/MACD 后重算并持久化', async (s) => {
-  await s.ev(`
-    document.querySelector('#tabs button[data-view="grid"]').click();
-    await new Promise(r=>setTimeout(r,400));
-    // 前面的用例直接对单个格子调过 setInterval('5d')（state.interval 没变），
-    // 所以这里不能靠点周期按钮——那个按钮还是 on 的，点了会 early-return
-    window.__term.grid.setIntervalAll('1m');
-    await new Promise(r=>setTimeout(r,1200));
-    // 等第一格 K 线真的到位，否则算出来的均线是空的
-    for (let i=0;i<100;i++){
-      const c = window.__term.grid.cells[0];
-      if (c && c.maSeries && c.maSeries.length && c.times && c.times.length > 60) break;
-      await new Promise(r=>setTimeout(r,100));
-    }
-    return 1;
-  `);
-
-  const before = await s.ev(`
-    const c = window.__term.grid.cells[0];
-    return { ma: c.maSeries.map(m=>m.p), bars: c.times.length, intraday: !!c.intraday };
-  `);
-  assert(!before.intraday, '第一格还在分时模式，用例前提不成立');
-  assert(before.bars > 60, 'K 线没加载，用例前提不成立');
-  assertEq(before.ma.join(','), '5,52,200,200', '默认均线周期不对');
-
-  // BOLL 默认关着，先打开才能验证它的周期真的生效
-  await s.ev(`
-    const b = document.querySelector('[data-ind="boll"]');
-    if (b && !b.classList.contains('on')) b.click();
-    await new Promise(r=>setTimeout(r,700));
-    return 1;
-  `);
-
-  const filled = await s.ev(`
-    document.querySelector('#ind-params-btn').click();
-    await new Promise(r=>setTimeout(r,160));
-    const pop = document.querySelector('.popover.params');
-    if (!pop) return { ok: false, why: '弹层没出来' };
-    const fields = ['ma0','ma1','ma2','ema','boll','bollMult','m0','m1','m2'];
-    const missing = fields.filter(k => !pop.querySelector('[data-f="'+k+'"]'));
-    if (missing.length) return { ok: false, why: '缺输入框 ' + missing.join(',') };
-    const set = (f,v) => { pop.querySelector('[data-f="'+f+'"]').value = v; };
-    set('ma0',7); set('ma1',30); set('ma2',120); set('ema',100);
-    set('boll',26); set('bollMult',2.5); set('m0',8); set('m1',21); set('m2',5);
-    pop.querySelector('[data-act="apply"]').click();
-    await new Promise(r=>setTimeout(r,700));
-    return { ok: true };
-  `);
-  assert(filled.ok, '参数弹层异常：' + filled.why);
-
+test('FVG 指标：默认启用，参数面板改动生效并持久化', async (s) => {
   const r = await s.ev(`
-    const c = window.__term.grid.cells[0];
-    const closes = c.closes, n = closes.length;
-    const mean = (k) => { let s=0; for (let i=n-k;i<n;i++) s+=closes[i]; return s/k; };
-    const saved = JSON.parse(localStorage.getItem('binance-terminal.v1')||'{}');
+    document.querySelector('#tabs button[data-view="grid"]').click();
+    await new Promise(r => setTimeout(r, 600));
+    const cells = window.__term.grid.cells.filter(c => c.mounted && c.chart && !c.intraday);
+    const c0 = cells[0];
+    for (let i = 0; i < 120; i++) {
+      if (c0 && c0.bars && c0.bars.length > 30 && c0.fvgState) break;
+      await new Promise(r => setTimeout(r, 100));
+    }
+    const st0 = c0.fvgState;
     return {
-      p: window.__term.state.indParams,
-      maP: c.maSeries.map(m=>m.p),
-      ma7: c.maSeries[0].vals[n-1], mean7: mean(7),
-      bollMid: c.bollSeries[1].vals[n-1], mean26: mean(26),
-      legend: c.legendEl.textContent.replace(/\\s+/g,' ').trim(),
-      mlegend: c.mlegendEl ? c.mlegendEl.textContent.replace(/\\s+/g,' ').trim() : '',
-      saved: saved.indParams || null,
-      popLeft: !!document.querySelector('.popover.params'),
+      cells: cells.length,
+      lines: c0.fvgLines.length,
+      overlay: !!c0.fvgOverlay,
+      boxes: st0 ? st0.boxes.length : -1,
+      paths: st0 ? st0.paths.length : -1,
+      labels: st0 ? st0.labels.length : -1,
+      hasOld: !!(document.querySelector('[data-ind]') || document.querySelector('#ind-params-btn')
+        || document.querySelector('#bc-cvd-btn') || document.querySelector('#bc-oi-btn')),
+      legend: c0.legendEl.textContent.replace(/\\s+/g, ' ').trim(),
     };
   `);
+  assert(r.cells > 0, '没有已挂载的格子');
+  assertEq(r.lines, 4, '均线应该有 4 条：' + r.lines);
+  assert(r.overlay, 'FVG 浮层图元没有挂上');
+  assert(r.boxes > 0, 'FVG 盒子没画出来');
+  assert(r.paths > 0, '均线预测线没画出来');
+  assert(!r.hasOld, '旧指标入口还残留着');
+  assert(/MA5/.test(r.legend) && /EMA200/.test(r.legend), '图例没显示均线：' + r.legend);
 
-  assertEq((r.p.ma || []).join(','), '7,30,120', 'state.indParams.ma 没更新');
-  assertEq(r.p.ema, 100, 'state.indParams.ema 没更新');
-  assertEq(r.p.boll, 26, 'state.indParams.boll 没更新');
-  assertEq(r.p.bollMult, 2.5, 'state.indParams.bollMult 没更新');
-  assertEq((r.p.macd || []).join(','), '8,21,5', 'state.indParams.macd 没更新');
-  assertEq(r.maP.join(','), '7,30,120,100', '均线序列的周期没跟着换');
-  assert(Math.abs(r.ma7 - r.mean7) < 1e-6, `MA7 数值不对：${r.ma7} vs 手算 ${r.mean7}`);
-  assert(Math.abs(r.bollMid - r.mean26) < 1e-6, `BOLL 中轨不对：${r.bollMid} vs 手算 ${r.mean26}`);
-  assert(r.legend.includes('MA7') && r.legend.includes('MA30') && r.legend.includes('MA120'),
-    '图例没跟着改：' + r.legend);
-  assert(r.legend.includes('EMA100'), '图例 EMA 没跟着改：' + r.legend);
-  assert(r.mlegend.includes('MACD 8,21,5'), 'MACD 图例参数没跟着改：' + r.mlegend);
-  assert(r.saved && (r.saved.macd || []).join(',') === '8,21,5', '参数没写进 localStorage');
-  assert(!r.popLeft, '应用后弹层没收起');
+  const ch = await s.ev(`
+    document.querySelector('#fvg-btn').click();
+    await new Promise(r => setTimeout(r, 300));
+    const mask = document.querySelector('#pine-mask');
+    const open = !mask.classList.contains('hidden');
+    const rows = mask.querySelectorAll('.pine-row').length;
+    const set = (k, v) => {
+      const el = mask.querySelector('[data-k="' + k + '"]');
+      if (!el) return false;
+      if (el.type === 'checkbox') el.checked = !!v; else el.value = v;
+      el.dispatchEvent(new Event('change', { bubbles: true }));
+      return true;
+    };
+    set('len52', 30);
+    set('maxBoxes', 5);
+    await new Promise(r => setTimeout(r, 700));
+    const c0 = window.__term.grid.cells.find(c => c.mounted && c.chart && !c.intraday);
+    const boxes = c0.fvgState ? c0.fvgState.boxes.length : -1;
+    const saved = JSON.parse(localStorage.getItem('binance-terminal.v1') || '{}').fvg || {};
+    return { open, rows, boxes, len52: saved.len52, maxBoxes: saved.maxBoxes,
+             legend: c0.legendEl.textContent.replace(/\\s+/g, ' ').trim() };
+  `);
+  assert(ch.open, '参数面板没打开');
+  assert(ch.rows >= 20, '参数项太少：' + ch.rows);
+  assert(ch.boxes <= 5 && ch.boxes > 0, 'maxBoxes=5 没生效：' + ch.boxes);
+  assertEq(ch.len52, 30, 'len52 没写进 localStorage');
+  assertEq(ch.maxBoxes, 5, 'maxBoxes 没写进 localStorage');
+  assert(/MA30/.test(ch.legend), '图例没跟着变成 MA30：' + ch.legend);
 
-  // 还原：恢复默认 + 关掉 BOLL，别影响后面的用例
+  const pine = await s.ev(`
+    document.querySelector('#pine-tabs button[data-ptab="code"]').click();
+    await new Promise(r => setTimeout(r, 900));
+    const ta = document.querySelector('#pine-code');
+    const len = ta.value.length;
+    const hasInd = /indicator\\(/.test(ta.value);
+    document.querySelector('#pine-close').click();
+    await new Promise(r => setTimeout(r, 200));
+    return { len, hasInd, closed: document.querySelector('#pine-mask').classList.contains('hidden') };
+  `);
+  assert(pine.len > 5000, 'Pine 脚本没载入：' + pine.len);
+  assert(pine.hasInd, 'Pine 脚本内容不对');
+  assert(pine.closed, '关闭按钮无效');
+
   await s.ev(`
-    document.querySelector('#ind-params-btn').click();
-    await new Promise(r=>setTimeout(r,160));
-    document.querySelector('.popover.params [data-act="reset"]').click();
-    await new Promise(r=>setTimeout(r,120));
-    document.querySelector('.popover.params [data-act="apply"]').click();
-    await new Promise(r=>setTimeout(r,500));
-    const b = document.querySelector('[data-ind="boll"]');
-    if (b && b.classList.contains('on')) b.click();
-    await new Promise(r=>setTimeout(r,500));
+    document.querySelector('#fvg-btn').click();
+    await new Promise(r => setTimeout(r, 250));
+    document.querySelector('#pine-reset').click();
+    await new Promise(r => setTimeout(r, 600));
+    document.querySelector('#pine-close').click();
+    await new Promise(r => setTimeout(r, 200));
     return 1;
   `);
-  const back = await s.ev('const p = window.__term.state.indParams; return { ma: p.ma.join(","), macd: p.macd.join(",") };');
-  assertEq(back.ma, '5,52,200', '恢复默认后均线周期不对');
-  assertEq(back.macd, '12,26,9', '恢复默认后 MACD 参数不对');
+  const back = await s.ev('const f = window.__term.state.fvg; return { len52: f.len52, maxBoxes: f.maxBoxes };');
+  assertEq(back.len52, 52, '恢复默认后 len52 不对');
+  assertEq(back.maxBoxes, 20, '恢复默认后 maxBoxes 不对');
 });
 
 test('爆量徽标：阈值生效，倍数与手算一致', async (s) => {
@@ -1300,15 +1176,7 @@ test('爆量徽标：阈值生效，倍数与手算一致', async (s) => {
   `);
 
   const setThr = async (v) => {
-    await s.ev(`
-      document.querySelector('#ind-params-btn').click();
-      await new Promise(r=>setTimeout(r,160));
-      const pop = document.querySelector('.popover.params');
-      pop.querySelector('[data-f="spike"]').value = ${v};
-      pop.querySelector('[data-act="apply"]').click();
-      await new Promise(r=>setTimeout(r,450));
-      return 1;
-    `);
+    await s.ev(`window.__term.state.indParams.spike = ${v}; return 1;`);
   };
 
   // 造一根确定的放量柱：把最后一根的成交额改成前 20 根均额的 5 倍。
@@ -1354,12 +1222,7 @@ test('爆量徽标：阈值生效，倍数与手算一致', async (s) => {
   await s.ev(`
     const cells = window.__term.grid.cells.filter(c => c.__origQ != null);
     for (const c of cells) { c.bars[c.bars.length-1][6] = c.__origQ; delete c.__origQ; c.renderHead(); }
-    document.querySelector('#ind-params-btn').click();
-    await new Promise(r=>setTimeout(r,160));
-    document.querySelector('.popover.params [data-act="reset"]').click();
-    await new Promise(r=>setTimeout(r,120));
-    document.querySelector('.popover.params [data-act="apply"]').click();
-    await new Promise(r=>setTimeout(r,400));
+    window.__term.state.indParams.spike = 3;
     return 1;
   `);
   const back = await s.ev('return window.__term.state.indParams.spike;');
@@ -2042,7 +1905,8 @@ test('详情面板：迷你走势可切 分时/5日/1天/1周/1月', async (s) =
     assertEq(r.win, win, '切到 ' + win + ' 后 state 不对：' + r.win);
     assertEq(r.on.join(','), win, '高亮没切过去：' + r.on.join(','));
     assertEq(r.saved, win, '窗口没写进 localStorage');
-    assert(r.n > 20, win + ' 的曲线没数据：' + r.n);
+    // 分时是「当天 00:00 起」的数据：刚过零点只有几根，门槛放宽（其余窗口必须 >20）
+    assert(r.n > (win === 'time' ? 3 : 20), win + ' 的曲线没数据：' + r.n);
     return r;
   };
 

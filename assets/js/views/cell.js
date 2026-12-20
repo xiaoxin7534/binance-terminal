@@ -7,7 +7,8 @@
 import { api } from '../core/api.js';
 import { state, market, save, dpOf, matchTab, matchMkt, isTabKey, DEFAULT_SYMBOLS } from '../core/store.js';
 import { fmtPrice, fmtCompact, fmtPct, fmtFunding, dirClass, symLabel } from '../core/fmt.js';
-import { sma, ema, boll, macd, macdLast, lastSma, lastEma, lastBoll } from '../core/ind.js';
+import { computeFvg, FVG_DEFAULTS } from '../core/fvg-model.js';
+import { OverlayPrimitive } from '../core/fvg-overlay.js';
 import { openPicker } from '../core/picker.js';
 
 const LC = window.LightweightCharts;
@@ -20,37 +21,11 @@ const IV_LABEL = {
 };
 /** 分时用 1 分钟数据算，但订阅要落回 1m 流 */
 export const wsInterval = (iv) => (iv === 'time' ? '1m' : iv === '5d' ? '5m' : iv);
-/* 均线槽位：配色与线型按位置固定，周期由 state.indParams 决定（用户可调） */
-const MA_SLOTS = [
-  { cls: 'lg-ma5', color: '#e8a33d', type: 'sma' },
-  { cls: 'lg-ma52', color: '#3b82f6', type: 'sma' },
-  { cls: 'lg-ma200', color: '#a855f7', type: 'sma' },
-  { cls: 'lg-ema200', color: '#f43f5e', type: 'ema', style: 2 },
-];
-const MA_FALLBACK = [5, 52, 200];
-
-/** 当前参数下的四条均线。CSS 类名只负责配色，所以不跟着周期改名 */
-function maDefs() {
-  const p = state.indParams || {};
-  const ma = Array.isArray(p.ma) ? p.ma : MA_FALLBACK;
-  return MA_SLOTS.map((d, i) => ({
-    ...d,
-    p: d.type === 'ema' ? (p.ema || 200) : (ma[i] || MA_FALLBACK[i]),
-  }));
-}
-
-/** 指标参数（带兜底，坏值不应该让整面墙画不出来） */
+/** 指标参数（主图只剩 FVG 那套，这里目前只剩爆量阈值） */
 function indParams() {
   const p = state.indParams || {};
-  const m = Array.isArray(p.macd) ? p.macd : [];
-  return {
-    boll: p.boll || 20,
-    bollMult: p.bollMult || 2,
-    macd: [m[0] || 12, m[1] || 26, m[2] || 9],
-    spike: p.spike > 0 ? p.spike : 3,
-  };
+  return { spike: p.spike > 0 ? p.spike : 3 };
 }
-const MACD_H = 72;
 const BAR_LIMIT = 500;
 
 /* 前端 K 线缓存：长墙上下来回滚动时不用每次都等接口 */
@@ -168,6 +143,14 @@ function themeColors() {
     upSoft: cv('--up-fill'),
     downSoft: cv('--down-fill'),
     maBg: bbg ? 'rgba(0,0,0,.92)' : (dark ? 'rgba(17,21,28,.86)' : 'rgba(255,255,255,.86)'),
+    // FVG 指标配色：5/52/200 三条均线 + 独立 EMA200
+    ma5: '#ff9800',
+    ma52: '#089981',
+    ma200: dark ? '#d1d4dc' : '#131722',
+    maEma: dark ? '#b39ddb' : '#673ab7',
+    ui: dark
+      ? { tagBg: 'rgba(30,34,45,0.88)', textBg: 'rgba(30,34,45,0.84)', labelBg: 'rgba(30,34,45,0.92)', labelBorder: 'rgba(255,255,255,0.10)', handleFill: '#131722' }
+      : { tagBg: 'rgba(255,255,255,0.90)', textBg: 'rgba(255,255,255,0.86)', labelBg: 'rgba(255,255,255,0.94)', labelBorder: 'rgba(0,0,0,0.10)', handleFill: '#ffffff' },
   };
 }
 
@@ -196,8 +179,10 @@ export class Cell {
     this.bars = [];
     this.times = [];
     this.closes = [];
-    this.maSeries = [];
-    this.bollSeries = [];
+    this.fvgLines = [];
+    this.fvgOverlay = null;
+    this.fvgState = null;
+    this.fvgTimer = 0;
     this.reqId = 0;
     this.legendIdx = -1;
     this.ready = false;
@@ -322,13 +307,11 @@ export class Cell {
     }
     this.chart = null;
     this.candle = null;
-    this.vol = null;
-    this.macdHist = null;
-    this.difLine = null;
-    this.deaLine = null;
-    this.maSeries = [];
-    this.bollSeries = [];
-    this.ind = null;
+    this.fvgOverlay = null;
+    this.fvgLines = [];
+    this.fvgState = null;
+    clearTimeout(this.fvgTimer);
+    this.fvgTimer = 0;
     this.mounted = false;
     this.bars = [];
     this.times = [];
@@ -342,7 +325,6 @@ export class Cell {
     this.intraday = isIntradayIv(this.interval);
     const C = themeColors();
     const dp = dpOf(this.symbol);
-    const ind = state.indicators;
     const W = Math.max(80, this.host.clientWidth || 320);
     const H = Math.max(80, this.host.clientHeight || 240);
     this.lastW = this.host.clientWidth;
@@ -430,85 +412,31 @@ export class Cell {
       });
     }
 
-    this.vol = this.chart.addSeries(LC.HistogramSeries, {
-      priceFormat: { type: 'volume' },
-      priceScaleId: 'vol',
-      lastValueVisible: false,
-      priceLineVisible: false,
-    }, 0);
-    this.chart.priceScale('vol').applyOptions({
-      scaleMargins: { top: 0.79, bottom: 0 },
-      visible: false,
-    });
-
-    this.maSeries = [];
-    this.bollSeries = [];
-    this.hasMacd = false;
-
+    // 主图指标：FVG + Smoothed MA 5/52/200（只有这一套）
+    this.fvgLines = [];
+    this.fvgOverlay = null;
     if (!this.intraday) {
-      // 均线
-      this.maSeries = maDefs().map((d) => ({
-        ...d,
-        vals: [],
-        series: this.chart.addSeries(LC.LineSeries, {
-          color: d.color,
-          lineWidth: 1,
-          lineStyle: d.style || 0,
-          priceLineVisible: false,
-          lastValueVisible: false,
-          crosshairMarkerVisible: false,
-        }, 0),
-      }));
-
-      // 布林带
-      this.bollSeries = [
-        { key: 'up', color: '#8b95a5' },
-        { key: 'mid', color: '#c0a24a' },
-        { key: 'low', color: '#8b95a5' },
+      this.fvgLines = [
+        { key: 'ma5', color: C.ma5, style: 0 },
+        { key: 'ma52', color: C.ma52, style: 0 },
+        { key: 'ma200', color: C.ma200, style: 0 },
+        { key: 'ema200', color: C.maEma, style: 2 },
       ].map((d) => ({
         ...d,
-        vals: [],
         series: this.chart.addSeries(LC.LineSeries, {
           color: d.color,
           lineWidth: 1,
-          lineStyle: 2,
+          lineStyle: d.style,
           priceLineVisible: false,
           lastValueVisible: false,
           crosshairMarkerVisible: false,
         }, 0),
       }));
-
-      // MACD 副图
-      this.hasMacd = ind.macd;
-      if (ind.macd) {
-        const mdp = Math.min(Math.max(dp, 2), 8);
-        const fmt = { type: 'price', precision: mdp, minMove: Math.pow(10, -mdp) };
-        this.macdHist = this.chart.addSeries(LC.HistogramSeries, {
-          priceScaleId: 'right',
-          priceFormat: fmt,
-          lastValueVisible: false,
-          priceLineVisible: false,
-          base: 0,
-        }, 1);
-        this.difLine = this.chart.addSeries(LC.LineSeries, {
-          priceScaleId: 'right', color: '#e8a33d', lineWidth: 1,
-          priceLineVisible: false, lastValueVisible: false, crosshairMarkerVisible: false,
-        }, 1);
-        this.deaLine = this.chart.addSeries(LC.LineSeries, {
-          priceScaleId: 'right', color: '#3b82f6', lineWidth: 1,
-          priceLineVisible: false, lastValueVisible: false, crosshairMarkerVisible: false,
-        }, 1);
-        try {
-          const panes = this.chart.panes();
-          if (panes && panes[1] && panes[1].setHeight) panes[1].setHeight(MACD_H);
-        } catch (e) { /* 旧版本忽略 */ }
-      }
+      this.fvgOverlay = new OverlayPrimitive();
+      try { this.candle.attachPrimitive(this.fvgOverlay); } catch (e) { this.fvgOverlay = null; }
     }
 
-    this.applyIndicators();
     this.bindEvents();
-    this.layoutLegends();
-    this.schedulePaneHeights();
     this.scheduleLegendLayout();
 
     if (!this.ro) {
@@ -522,14 +450,6 @@ export class Cell {
     try {
       const panes = this.chart.panes();
       if (!panes) return;
-      if (this.hasMacd && panes[1] && panes[1].setHeight) {
-        // 指标窗占 22%，上下都限幅：小格里不至于把 K 线挤没，大格里也不至于太高
-        const h = Math.round(Math.max(56, Math.min(140, this.host.clientHeight * 0.22)));
-        panes[1].setHeight(h);
-      }
-      // 大图用这个钩子管额外副图（CVD / 持仓量）的高度。
-      // 必须挂在 Cell 的这套调度里：setHeight 会被内部布局覆盖，得在布局稳定后再设一次
-      if (this.extraPanes) this.extraPanes(panes);
     } catch (e) { /* ignore */ }
   }
 
@@ -609,28 +529,7 @@ export class Cell {
   }
 
   layoutLegends() {
-    if (this.disposed || !this.chart || !this.mlegendEl) return;
-    const ind = state.indicators;
-    if (!ind.macd || !this.hasMacd) {
-      this.mlegendEl.style.display = 'none';
-      return;
-    }
-    this.mlegendEl.style.display = '';
-    let th = 24;
-    let mh = MACD_H;
-    let below = 0;
-    try {
-      th = this.chart.timeScale().height() || 24;
-      const panes = this.chart.panes();
-      if (panes && panes[1] && panes[1].getHeight) mh = panes[1].getHeight();
-      // pane 1 不一定贴着时间轴：大图还会往下挂 CVD / 持仓量副图，
-      // 不把下面这些的高度算进去，MACD 图例就会被顶到最底下
-      for (let i = 2; panes && i < panes.length; i++) {
-        if (panes[i] && panes[i].getHeight) below += panes[i].getHeight();
-      }
-    } catch (e) { /* ignore */ }
-    this.mlegendEl.style.bottom = (th + below + mh - 18) + 'px';
-    this.mlegendEl.style.top = 'auto';
+    if (this.mlegendEl) this.mlegendEl.style.display = 'none';
   }
 
   timeIdx(time) {
@@ -872,24 +771,20 @@ export class Cell {
     const C = themeColors();
     const n = this.bars.length;
     const candles = new Array(n);
-    const vols = new Array(n);
     for (let i = 0; i < n; i++) {
       const b = this.bars[i];
       const t = this.times[i];
       candles[i] = { time: t, open: b[1], high: b[2], low: b[3], close: b[4] };
-      vols[i] = { time: t, value: b[5], color: b[4] >= b[1] ? C.upVol : C.downVol };
     }
     this.candle.setData(candles);
-    this.vol.setData(vols);
     // 最新价那条横线的颜色跟着最后一根走（原来只在收到实时推送时才更新，
     // 刚加载完会停在建图时的默认色，大图上看得特别明显）
     if (n) {
       const last = this.bars[n - 1];
       this.candle.applyOptions({ priceLineColor: last[4] >= last[1] ? C.up : C.down });
     }
-    this.recalcIndicators();
+    this.recalcFvg();
     if (!silent) this.fitRange();
-    this.layoutLegends();
   }
 
   paintIntraday(silent) {
@@ -907,21 +802,12 @@ export class Cell {
     const n = this.times.length;
     const step = this.intradayStep();
     const line = [];
-    const vols = [];
     for (let i = 0; i < n; i += step) {
       const end = Math.min(n, i + step);
-      const close = this.closes[end - 1];
-      const prev = i > 0 ? this.closes[i - 1] : close;
-      let v = 0;
-      for (let j = i; j < end; j++) v += this.vols[j] || 0;
-      const t = this.times[i];
-      line.push({ time: t, value: close });
-      vols.push({ time: t, value: v, color: close < prev ? C.downVol : C.upVol });
+      line.push({ time: this.times[i], value: this.closes[end - 1] });
     }
     this.candle.setData(line);
-    if (this.vol) this.vol.setData(vols);
     if (!silent) this.fitRange();
-    this.layoutLegends();
   }
 
   /** 分时抽样步长：小格子里 1440 个点会糊成毛边，约每 1.6px 一个点。
@@ -1039,52 +925,77 @@ export class Cell {
     }, 140);
   }
 
-  recalcIndicators() {
-    if (this.intraday) return;
-    const ind = state.indicators;
-    const closes = this.closes;
-    const times = this.times;
-
-    if (ind.ma) {
-      // 参数可能刚被改过，周期要跟着更新（序列本身按位置复用，不重建）
-      const defs = maDefs();
-      this.maSeries.forEach((m, k) => {
-        m.p = defs[k].p;
-        m.vals = m.type === 'ema' ? ema(closes, m.p) : sma(closes, m.p);
-        m.series.applyOptions({ visible: true });
-        m.series.setData(toLine(times, m.vals));
-      });
-    }
-    if (ind.boll) {
-      const P = indParams();
-      const b = boll(closes, P.boll, P.bollMult);
-      for (const s of this.bollSeries) {
-        s.vals = b[s.key];
-        s.series.applyOptions({ visible: true });
-        s.series.setData(toLine(times, s.vals));
+  /** 重算 FVG 指标：4 条均线写进折线序列，FVG 盒 / 预测线 / 斜率标签交给浮层图元 */
+  recalcFvg() {
+    if (this.intraday || !this.chart) return;
+    const n = this.bars.length;
+    if (!n) {
+      if (this.fvgOverlay) {
+        this.fvgOverlay.setState({
+          boxes: [], paths: [], labels: [], drawings: [], selectedId: null,
+          lastIndex: 0, lastTime: 0, barInterval: 0, timeIndex: null, decimals: 2,
+        });
       }
+      return;
     }
-    if (ind.macd && this.macdHist) {
-      const [f, sl, g] = indParams().macd;
-      const m = macd(closes, f, sl, g);
-      this.ind = m;
-      const C = themeColors();
-      this.macdHist.setData(m.hist.map((v, i) => ({
-        time: times[i], value: v, color: v >= 0 ? C.upVol : C.downVol,
-      })));
-      this.difLine.setData(toLine(times, m.dif));
-      this.deaLine.setData(toLine(times, m.dea));
+    const candles = new Array(n);
+    for (let i = 0; i < n; i++) {
+      const b = this.bars[i];
+      candles[i] = { time: this.times[i], open: b[1], high: b[2], low: b[3], close: b[4] };
+    }
+    const cfg = state.fvg || FVG_DEFAULTS;
+    const C = themeColors();
+    const dp = dpOf(this.symbol);
+    const dec = Math.min(Math.max(dp, 2), 4);
+    let res = null;
+    try {
+      res = computeFvg(candles, cfg, {
+        decimals: dec,
+        colors: { ma5: C.ma5, ma52: C.ma52, ma200: C.ma200, maEma: C.maEma },
+      });
+    } catch (e) { res = null; }
+    this.fvgState = res;
+
+    const showMA = cfg.showMA !== false;
+    for (const ln of this.fvgLines) {
+      const isEma = ln.key === 'ema200';
+      const visible = isEma ? (cfg.showEMA200 !== false) : showMA;
+      try { ln.series.applyOptions({ visible, color: ln.color }); } catch (e) { /* ignore */ }
+      if (!visible || !res) { try { ln.series.setData([]); } catch (e) { /* ignore */ } continue; }
+      const vals = res[ln.key];
+      const data = [];
+      for (let i = 0; i < vals.length; i++) {
+        const v = vals[i];
+        if (v == null || !isFinite(v)) continue;
+        data.push({ time: this.times[i], value: v });
+      }
+      try { ln.series.setData(data); } catch (e) { /* ignore */ }
+    }
+
+    if (this.fvgOverlay) {
+      this.fvgOverlay.setState({
+        boxes: res ? res.boxes : [],
+        paths: res ? res.paths : [],
+        labels: res ? res.labels : [],
+        drawings: [],
+        selectedId: null,
+        lastIndex: n - 1,
+        lastTime: this.times[n - 1],
+        barInterval: 0,
+        timeIndex: null,
+        decimals: dec,
+        ui: C.ui,
+      });
     }
   }
 
-  applyIndicators() {
-    const ind = state.indicators;
-    for (const m of this.maSeries) m.series.applyOptions({ visible: !!ind.ma });
-    for (const s of this.bollSeries) s.series.applyOptions({ visible: !!ind.boll });
-    if (this.vol) this.vol.applyOptions({ visible: !!ind.vol });
-    this.chart.priceScale('vol').applyOptions({
-      scaleMargins: ind.vol ? { top: 0.79, bottom: 0 } : { top: 1, bottom: 0 },
-    });
+  /** 实时推送每根 K 线都会来一次：节流到 300ms，别 8 个格子一起重算 */
+  scheduleFvg() {
+    if (this.intraday || this.fvgTimer) return;
+    this.fvgTimer = setTimeout(() => {
+      this.fvgTimer = 0;
+      if (!this.disposed && this.mounted) this.recalcFvg();
+    }, 300);
   }
 
   /* ---------------- 实时 ---------------- */
@@ -1102,16 +1013,8 @@ export class Cell {
       } else {
         this.closes[n - 1] = close; this.vols[n - 1] = d[5] || 0;
       }
-      const i = this.times.length - 1;
-      const down = i > 0 && this.closes[i] < this.closes[i - 1];
       try {
         this.candle.update({ time: this.times[i], value: this.closes[i] });
-        if (this.vol) {
-          this.vol.update({
-            time: this.times[i], value: this.vols[i] || 0,
-            color: down ? C.downVol : C.upVol,
-          });
-        }
       } catch (e) { /* ignore */ }
       this.renderHead();
       if (this.legendIdx < 0) this.renderLegend(this.times.length - 1);
@@ -1132,51 +1035,11 @@ export class Cell {
       this.closes[n - 1] = d[4];
     }
     this.candle.update({ time: t, open: d[1], high: d[2], low: d[3], close: d[4] });
-    this.vol.update({ time: t, value: d[5], color: d[4] >= d[1] ? C.upVol : C.downVol });
     this.candle.applyOptions({ priceLineColor: d[4] >= d[1] ? C.up : C.down });
-    this.updateTail();
+    this.scheduleFvg();
     this.renderHead();
     if (this.legendIdx < 0) this.renderLegend(this.times.length - 1);
-    if (this.onData) this.onData();     // 大图靠这个回调增量刷新 CVD
-  }
-
-  updateTail() {
-    const ind = state.indicators;
-    const i = this.times.length - 1;
-    const t = this.times[i];
-    const closes = this.closes;
-    const C = themeColors();
-
-    if (ind.ma) {
-      for (const m of this.maSeries) {
-        const v = m.type === 'ema' ? lastEma(closes, m.p) : lastSma(closes, m.p);
-        if (v !== null && v !== undefined) {
-          m.vals[i] = v;
-          m.series.update({ time: t, value: v });
-        }
-      }
-    }
-    if (ind.boll) {
-      const P = indParams();
-      const b = lastBoll(closes, P.boll, P.bollMult);
-      if (b) {
-        for (const s of this.bollSeries) {
-          s.vals[i] = b[s.key];
-          s.series.update({ time: t, value: b[s.key] });
-        }
-      }
-    }
-    if (ind.macd && this.macdHist) {
-      const [f, sl, g] = indParams().macd;
-      const m = macdLast(closes, f, sl, g);
-      if (!this.ind) this.ind = { dif: [], dea: [], hist: [] };
-      this.ind.dif[i] = m.dif;
-      this.ind.dea[i] = m.dea;
-      this.ind.hist[i] = m.hist;
-      this.macdHist.update({ time: t, value: m.hist, color: m.hist >= 0 ? C.upVol : C.downVol });
-      this.difLine.update({ time: t, value: m.dif });
-      this.deaLine.update({ time: t, value: m.dea });
-    }
+    if (this.onData) this.onData();
   }
 
   /* ---------------- 渲染 ---------------- */
@@ -1256,34 +1119,27 @@ export class Cell {
       if (this.mlegendEl) this.mlegendEl.innerHTML = '';
       return;
     }
-    const ind = state.indicators;
+    // 主图只剩 FVG 那套：图例显示四条均线（颜色和线一致）
+    const cfg = state.fvg || FVG_DEFAULTS;
+    const res = this.fvgState;
+    const C = themeColors();
     const parts = [];
-
-    if (ind.ma) {
-      for (const m of this.maSeries) {
-        const v = m.vals && m.vals[i];
-        const nm = (m.type === 'ema' ? 'EMA' : 'MA') + m.p;
-        parts.push(`<span class="${m.cls}">${nm} <b>${v == null ? '--' : fmtPrice(v, dp)}</b></span>`);
+    if (res) {
+      const defs = [
+        { key: 'ma5', name: 'MA' + cfg.len5, color: C.ma5, show: cfg.showMA !== false },
+        { key: 'ma52', name: 'MA' + cfg.len52, color: C.ma52, show: cfg.showMA !== false },
+        { key: 'ma200', name: 'MA' + cfg.len200, color: C.ma200, show: cfg.showMA !== false },
+        { key: 'ema200', name: 'EMA' + cfg.lenEMA200, color: C.maEma, show: cfg.showEMA200 !== false },
+      ];
+      for (const d of defs) {
+        if (!d.show) continue;
+        const arr = res[d.key];
+        const v = arr ? arr[i] : null;
+        parts.push(`<span style="color:${d.color}">${d.name} <b>${v == null ? '--' : fmtPrice(v, dp)}</b></span>`);
       }
     }
-    if (ind.boll && this.bollSeries[1] && this.bollSeries[1].vals[i] != null) {
-      const b = this.bollSeries;
-      parts.push(`<span>BOLL <b>${fmtPrice(b[1].vals[i], dp)}</b></span>`);
-    }
     this.legendEl.innerHTML = parts.join('');
-
-    if (ind.macd && this.mlegendEl && this.ind) {
-      const mdp = Math.min(Math.max(dp, 2), 8);
-      const dif = this.ind.dif && this.ind.dif[i];
-      const dea = this.ind.dea && this.ind.dea[i];
-      const hist = this.ind.hist && this.ind.hist[i];
-      const [mf, ms, mg] = indParams().macd;
-      this.mlegendEl.innerHTML =
-        `<span class="lg-macd lg-param">MACD ${mf},${ms},${mg}</span>` +
-        `<span class="lg-macd lg-v">DIF <b>${dif == null ? '--' : dif.toFixed(mdp)}</b></span>` +
-        `<span class="lg-macd lg-v">DEA <b>${dea == null ? '--' : dea.toFixed(mdp)}</b></span>` +
-        `<span class="lg-macd lg-v">MACD <b class="${dirClass(hist)}">${hist == null ? '--' : hist.toFixed(mdp)}</b></span>`;
-    }
+    if (this.mlegendEl) this.mlegendEl.innerHTML = '';
   }
 
   applyTheme() {
@@ -1310,6 +1166,12 @@ export class Cell {
       this.candle.applyOptions({
         upColor: C.up, downColor: C.down, wickUpColor: C.up, wickDownColor: C.down,
       });
+      // 均线颜色随主题（MA200 深色下是浅灰，EMA200 紫）
+      const cols = { ma5: C.ma5, ma52: C.ma52, ma200: C.ma200, ema200: C.maEma };
+      for (const ln of this.fvgLines) {
+        ln.color = cols[ln.key] || ln.color;
+        try { ln.series.applyOptions({ color: ln.color }); } catch (e) { /* ignore */ }
+      }
     }
     this.repaintColors();
   }
