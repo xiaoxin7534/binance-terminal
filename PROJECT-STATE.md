@@ -3021,3 +3021,70 @@ exe 与便携包已重打（09:18）。
 - 清空后空状态必须提示「添加」，且不能再引导去热门；撤销后自选恢复
 
 exe 与便携包已重打（18:35）。
+
+---
+
+## 2026-12-20 23:35 · hotfix：新品种/外汇合约 + 外汇分类 + 打开慢（第 47 轮）
+
+用户三件事：①最近上的新品种（尤其日元等汇率合约）终端里没有 ②汇率没有单独分类 ③一段时间没打开，打开后行情要好几秒才出来。
+
+### 1. 新品种没出现：合约清单只认 !ticker@arr
+
+对比 `/fapi/v1/exchangeInfo`（828 个 TRADING）和终端实际有的（743 个），缺 **85 个**：
+
+- 外汇合约 4 个（USDJPYUSDC / EURUSDUSDC / GBPUSDUSDC / USDBRLUSDT）
+- 周末休市的美股/港股/台股/韩股合约 66 个
+- 其他：季度合约、USD1/U/BTC 计价的、个别新币
+
+根因：品种清单完全由 `!ticker@arr` 推送产生。实测外汇合约在 `/market/stream` 上订阅
+`@ticker / @aggTrade / @kline_1m / @bookTicker` **只回 ack 不给数据**，而 REST 的
+`/fapi/v1/ticker/24hr` 有完整数据。周末休市的股票同理（没成交就不推 ticker）。
+
+修复（server.py）：
+
+- 新增 `futures_rest_bootstrap()`：启动 1 秒后拉一次 `/fapi/v1/ticker/24hr` 全量，
+  把终端没有的合约补进 `HUB.tickers`，之后每 120 秒补一次；已有 WS 实时数据
+  （10 秒内更新过）的不覆盖。新进来的品种照常走 `note_new_symbol / note_new_listing`
+  （启动 90 秒内只收录不通知，不会弹一堆通知）
+- 新增 `fx_poller()`：外汇不在流里，单独每 5 秒轮询一次（4 个品种）
+- `on_futures_ticker(m, rest=False)`：REST 来源不计入 WS 心跳
+- 418/429 限流时退避 60~180 秒，别越撞越久
+
+结果：缺失从 85 → 13，剩下 13 个全是 USD1/U/BTC 计价、季度合约和稳定币（有意排除的）。
+
+### 2. 外汇没有单独分类
+
+- `sector_rules.py`：新增板块 `FX`（标签「外汇」），`TYPE_MAP["FX"] = "FX"`，
+  `keys_from_futures` 遇到 `underlyingType == "FX"` 时同时打 `FX` 和 `TRADFI`
+  （TradFi 页签不漏，Crypto 页签正确排除）
+- `load_sectors()` 把规则表里的新标签补进 `SECTORS["labels"]`（旧 sectors.json 没有 FX）
+- `futures_rest_bootstrap` 拿到 exchangeInfo 后**直接**给 4 个外汇 base 打上 FX 板块，
+  不走异步归类（USDBRL 在现货有别的标签，走异步只会拿到 TradFi）
+- 前端：列表页新增「外汇」页签（`data-t="fx"`）、板块 chip 行加 FX、
+  格子墙「板块」菜单也自动带上（TAB_KEYS 加 fx）
+
+### 3. 打开慢：手写 HTTP 读循环卡在 16KB
+
+日志里一直有 `EOFError: Compressed file ended before the end-of-stream marker`
+（资金费率、exchangeInfo、K 线都有）。查下来是 `_https_via_socks_once` 自己手写
+socket + 手工解 chunked：读 `/fapi/v1/premiumIndex`（chunked + gzip）时
+**第一次 recv 拿到 16384 字节后就卡住直到超时**，于是 K 线偶发失败、前端等重试。
+
+- 改用标准库 `http.client.HTTPSConnection` 子类，connect 走 SOCKS5：
+  实测 premiumIndex 217KB / ticker 306KB / exchangeInfo 1.2MB 全部一次读全
+- `https_via_socks` 包一层 3 次重试（针对 EOF/SSL/连接错误）
+- 缓存命中的 `/api/klines` 从 **1~3 秒** 降到 **4ms**（之前其实是每次都失败重拉）
+- 行情快照保留期 3 天 → 30 天：久未打开时也能立刻出列表和价格，WS 连上 1~2 秒覆盖成实时值
+- K 线预取开始时间 6 秒 → 1.5 秒，和服务端启动/浏览器加载重叠
+
+### 验证
+
+`55/55`（新增 2 条，改 1 条）：
+
+- 「汇率合约：独立外汇分类，不在行情流里也能显示」：接口里 FX 合约 ≥3 个、有价格、
+  `sec` 含 FX 且含 TRADFI、标签为「外汇」、列表有「外汇」页签、板块 chip 有 FX、
+  切过去行数与接口一致且都是汇率品种
+- 「行情加载：缓存命中的 K 线秒回」：冷请求正常返回、热请求 <300ms、/api/market <500ms
+- 「列表工具栏」：标签数 9 → 10（加了外汇）；窄屏下标签条改为**折行**而不是横向滚动裁掉
+
+exe 与便携包已重打（23:28）。

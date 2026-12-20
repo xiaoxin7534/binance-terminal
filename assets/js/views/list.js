@@ -28,7 +28,7 @@ const COLS = [
 ];
 
 // 与币安官网的分类顺序保持一致
-const SECTOR_ORDER = ['AI', 'L1', 'RWA', 'L2', 'GAME', 'MEME', 'INFRA', 'DEFI', 'META', 'TRADFI', 'CHINESE'];
+const SECTOR_ORDER = ['AI', 'L1', 'RWA', 'L2', 'GAME', 'MEME', 'INFRA', 'DEFI', 'META', 'TRADFI', 'FX', 'CHINESE'];
 
 const STAR_SVG = '<svg class="star" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9"><path d="M12 3.6l2.6 5.3 5.8.8-4.2 4.1 1 5.8-5.2-2.8-5.2 2.8 1-5.8L3.6 9.7l5.8-.8z"/></svg>';
 

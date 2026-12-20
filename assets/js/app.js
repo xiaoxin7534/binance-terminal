@@ -247,7 +247,7 @@ function updateTape(dirty) {
 
 /* ------------------------------------------------------------------ 板块选择 */
 const FIXED_NAMES = {
-  crypto: 'Crypto', tradfi: 'TradFi', usdc: 'USDC', new: '新币', preipo: 'Pre-IPO',
+  crypto: 'Crypto', tradfi: 'TradFi', fx: '外汇', usdc: 'USDC', new: '新币', preipo: 'Pre-IPO',
   premarket: 'Pre-Market', chinese: 'Chinese', perp: '永续', spot: '现货',
 };
 

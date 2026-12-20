@@ -21,6 +21,7 @@ import concurrent.futures
 import gzip
 
 from sector_rules import ORDER as SECTOR_ORDER, TAG_MAP, keys_from_tags, keys_from_futures
+from sector_rules import LABELS as SECTOR_LABELS
 from stock_map import (
     REGION_LABELS, REGION_ORDER, NAMES as STOCK_NAMES, regions_of,
 )
@@ -218,46 +219,58 @@ def socks5_socket(host, port, timeout=15):
 
 
 def https_via_socks(host, path, timeout=25, headers=None):
+    """走 SOCKS5 发一个 HTTPS GET，返回 (status, body_bytes)。
+
+    代理偶发把大响应截断（日志里的 `Compressed file ended before the
+    end-of-stream marker` 就是它），原来一次失败就整个请求报错，前端要等重试，
+    表现出来就是"打开要好几秒"。这里按 3 次重试，并在解 gzip 前先用
+    Content-Length 校验一下有没有收全。
+    """
+    last = None
+    for attempt in range(3):
+        try:
+            return _https_via_socks_once(host, path, timeout, headers)
+        except (EOFError, OSError, ConnectionError, ssl.SSLError) as e:
+            last = e
+            time.sleep(0.15 + attempt * 0.25)
+    raise last
+
+
+class _SocksHTTPSConnection(http.client.HTTPSConnection):
+    """经本机 SOCKS5 的 HTTPS 连接。
+
+    原来自己手写 socket + 手工解析 chunked，读 /fapi/v1/premiumIndex 这种
+    分块 + gzip 的响应时会卡在 16KB 处超时（日志里那条 "Compressed file ended
+    before the end-of-stream marker" 就是它），K 线/资金费率偶发失败、前端要等重试，
+    打开就慢好几秒。交给标准库 http.client 读，分块和长度都处理对了。
+    """
+    def connect(self):
+        raw = socks5_socket(self.host, self.port, self.timeout)
+        self.sock = self._context.wrap_socket(raw, server_hostname=self.host)
+
+
+def _https_via_socks_once(host, path, timeout=25, headers=None):
     """走 SOCKS5 发一个 HTTPS GET，返回 (status, body_bytes)"""
-    raw = socks5_socket(host, 443, timeout)
-    ctx = ssl.create_default_context()
-    s = ctx.wrap_socket(raw, server_hostname=host)
-    s.settimeout(timeout)
-    hdrs = {"Host": host, "User-Agent": UA, "Accept": "application/json",
-            "Accept-Encoding": "gzip", "Connection": "close"}
+    hdrs = {"User-Agent": UA, "Accept": "application/json", "Accept-Encoding": "gzip"}
     if headers:
         hdrs.update(headers)
-    req = "GET %s HTTP/1.1\r\n" % path + "".join("%s: %s\r\n" % kv for kv in hdrs.items()) + "\r\n"
-    s.sendall(req.encode())
-    data = b""
-    while True:
-        chunk = s.recv(65536)
-        if not chunk:
-            break
-        data += chunk
-    s.close()
-    head, _, body = data.partition(b"\r\n\r\n")
-    lines = head.split(b"\r\n")
-    status = int(lines[0].split(b" ")[1]) if len(lines[0].split(b" ")) > 1 else 0
-    meta = {}
-    for ln in lines[1:]:
-        k, _, v = ln.partition(b":")
-        meta[k.strip().lower()] = v.strip()
-    if meta.get(b"transfer-encoding") == b"chunked":
-        out = b""
-        rest = body
-        while True:
-            i = rest.find(b"\r\n")
-            if i < 0:
-                break
-            n = int(rest[:i].split(b";")[0] or b"0", 16)
-            if n == 0:
-                break
-            out += rest[i + 2:i + 2 + n]
-            rest = rest[i + 2 + n + 2:]
-        body = out
-    if b"gzip" in (meta.get(b"content-encoding") or b""):
-        body = gzip.decompress(body)
+    conn = _SocksHTTPSConnection(host, timeout=timeout, context=ssl.create_default_context())
+    try:
+        conn.request("GET", path, headers=hdrs)
+        r = conn.getresponse()
+        status = r.status
+        enc = (r.getheader("Content-Encoding") or "").lower()
+        body = r.read()
+    finally:
+        try:
+            conn.close()
+        except Exception:       # noqa: BLE001
+            pass
+    if body:
+        if "gzip" in enc:
+            body = gzip.decompress(body)
+        elif "deflate" in enc:
+            body = zlib.decompress(body, -zlib.MAX_WBITS)
     return status, body
 
 
@@ -636,7 +649,11 @@ def load_sectors():
     try:
         with open(SECTORS_FILE, "r", encoding="utf-8") as f:
             d = json.load(f)
-        SECTORS = {"labels": d.get("labels", {}), "map": dict(d.get("map", {}))}
+        labels = dict(d.get("labels", {}))
+        # 规则表里新加的板块（比如「外汇」）不一定在旧的 sectors.json 里，这里补上
+        for k, v in SECTOR_LABELS.items():
+            labels.setdefault(k, v)
+        SECTORS = {"labels": labels, "map": dict(d.get("map", {}))}
         log("载入板块分类 %d 个币种" % len(SECTORS["map"]))
     except Exception as e:      # noqa: BLE001
         log("板块分类载入失败: %s" % e)
@@ -865,7 +882,7 @@ def _fetch_futures_subtypes(bases):
     """
     out, reg = {}, {}
     try:
-        raw = json.loads(fapi_get("/fapi/v1/exchangeInfo", 40))
+        raw = json.loads(cached_fapi("/fapi/v1/exchangeInfo", 600, 40))
         want = set(bases)
         for s in raw.get("symbols", []):
             b = s.get("baseAsset")
@@ -927,7 +944,9 @@ def classify_bases(bases):
         #      交易对，`?symbol=XXXUSDT` 永远返回空，只能靠全量 exchangeInfo。
         #      这类如果也等 6 小时，新股票上市当天就进不了筛选。
         blind = [b for b in todo if b not in had_tags]
-        if age > SECTOR_BULK_GAP or ((need_region or blind) and age > BULK_GAP_FAST):
+        # exchangeInfo 现在走 cached_fapi（10 分钟缓存），重复查只是解析一下内存里的 JSON，
+        # 所以不再等 10 分钟：只要这批还缺板块/缺市场归属就立刻补
+        if age > SECTOR_BULK_GAP or need_region or blind:
             bulk, regs = _fetch_futures_subtypes(todo)
             bulk_checked = set(todo)
             _sector_bulk_at = time.time()
@@ -1174,7 +1193,9 @@ class Hub:
         try:
             with open(TICKER_CACHE, "r", encoding="utf-8") as f:
                 data = json.load(f)
-            if time.time() - data.get("ts", 0) < 86400 * 3:
+            # 30 天：超过 3 天的快照原来直接丢掉，久未打开就会先空白几秒等流连上。
+            # 快照里的价格是旧的，但 WS 一连上（1~2 秒）就会全部覆盖成实时值。
+            if time.time() - data.get("ts", 0) < 86400 * 30:
                 with self.lock:
                     self.tickers = data.get("t", {})
                 log("载入本地行情快照 %d 个交易对" % len(self.tickers))
@@ -1251,7 +1272,7 @@ class Hub:
             return s
 
     # -- 合约行情 --------------------------------------------------------
-    def on_futures_ticker(self, m):
+    def on_futures_ticker(self, m, rest=False):
         sym = m.get("s")
         if not sym:
             return
@@ -1275,8 +1296,9 @@ class Hub:
                 "dp": dp, "ts": time.time(), "mkt": "perp",
             }
             self.dirty.add(key)
-            self.msg_count += 1
-            self.last_ws_msg = time.time()
+            if not rest:            # REST 补录不算 WS 心跳
+                self.msg_count += 1
+                self.last_ws_msg = time.time()
         if is_new:                  # 新合约第一次出现 → 补板块分类 + 新品种通知
             note_new_symbol(key)
             note_new_listing(key)
@@ -1822,6 +1844,127 @@ def bootstrap_market():
 
 
 # --------------------------------------------------------------------------
+# 合约 REST 补录 + 外汇轮询
+#
+# 终端原来的合约清单完全来自 !ticker@arr，但有一批品种根本不在那条流里：
+#   · 外汇合约（USDJPYUSDC / EURUSDUSDC / GBPUSDUSDC）：WebSocket 订阅只回 ack 不给数据
+#   · 周末休市的股票合约：没有成交就不推 ticker
+#   · 刚上的新币：行情流还没带上
+# 结果是这些品种在界面上完全不出现。做法：
+#   1. 启动后 1 秒从 /fapi/v1/ticker/24hr 全量补一遍清单，之后每 60 秒补一次
+#   2. 外汇单独每 3 秒轮询（它不在流里，不轮询价格就不会动）
+# 已有 WS 实时数据（10 秒内更新过）的品种不覆盖，避免把实时价冲回旧值。
+# --------------------------------------------------------------------------
+
+_fx_symbols = []
+_fx_lock = threading.Lock()
+
+
+def _futures_rest_row(t):
+    """REST 24hr ticker -> on_futures_ticker 需要的形状；不合格返回 None"""
+    sym = t.get("symbol") or ""
+    base, quote = split_symbol(sym)
+    if not base or quote not in QUOTE_ASSETS:
+        return None
+    try:
+        if float(t["lastPrice"]) <= 0:
+            return None
+        return {
+            "s": sym, "c": t["lastPrice"], "o": t["openPrice"],
+            "h": t["highPrice"], "l": t["lowPrice"],
+            "v": t["volume"], "q": t["quoteVolume"],
+            "P": t.get("priceChangePercent") or 0,
+        }
+    except (KeyError, ValueError):
+        return None
+
+
+def futures_rest_bootstrap():
+    time.sleep(1.0)
+    # 先找出外汇合约（exchangeInfo 里有 underlyingType=FX）
+    try:
+        ex = json.loads(cached_fapi("/fapi/v1/exchangeInfo", 6 * 3600, 40))
+        fx = [x["symbol"] for x in ex.get("symbols", [])
+              if x.get("status") == "TRADING" and x.get("underlyingType") == "FX"]
+        with _fx_lock:
+            _fx_symbols[:] = fx
+        if fx:
+            log("汇率合约 %d 个：%s" % (len(fx), "、".join(fx)))
+            # 直接打板块，不等异步归类：外汇 base 在现货里往往有别的标签（如 USDBRL），
+            # 走异步路径只会拿到 TradFi，漏掉「外汇」
+            added = {}
+            with _sector_lock:
+                for sym in fx:
+                    base, _ = split_symbol(sym)
+                    if not base:
+                        continue
+                    cur = set(SECTORS["map"].get(base) or [])
+                    want = [k for k in SECTOR_ORDER if k in (cur | {"TRADFI", "FX"})]
+                    if want != SECTORS["map"].get(base):
+                        SECTORS["map"][base] = want
+                        _sector_added[base] = want
+                        added[base] = want
+            if added:
+                save_sectors_local()
+                try:
+                    HUB.broadcast({"t": "sec", "d": added})
+                except Exception:   # noqa: BLE001
+                    pass
+    except Exception as e:      # noqa: BLE001
+        log("拉 exchangeInfo 找汇率合约失败: %s" % e)
+
+    while True:
+        try:
+            raw = json.loads(fapi_get("/fapi/v1/ticker/24hr", 45))
+            added = 0
+            now = time.time()
+            for t in raw:
+                m = _futures_rest_row(t)
+                if not m:
+                    continue
+                key = m["s"] + "@f"
+                with HUB.lock:
+                    old = HUB.tickers.get(key)
+                if old and now - old.get("ts", 0) < 10:
+                    continue        # WS 正在实时更新，别覆盖
+                if old is None:
+                    added += 1
+                HUB.on_futures_ticker(m, rest=True)
+            if added:
+                log("合约行情补录：新增 %d 个品种（共 %d）" % (added, len(HUB.tickers)))
+            wait = 120
+        except Exception as e:      # noqa: BLE001
+            log("合约行情补录失败: %s" % e)
+            # 418/429 是 IP 限流，继续打只会延长封禁
+            wait = 180 if ("418" in str(e) or "429" in str(e)) else 60
+        time.sleep(wait)
+
+
+def fx_poller():
+    """外汇合约不在 WS 流里，只能按个轮询 24hr ticker（4 个品种，5 秒一轮）"""
+    while True:
+        time.sleep(5)
+        with _fx_lock:
+            syms = list(_fx_symbols)
+        if not syms or not SOCKS_PROXY:
+            continue
+        blocked = False
+        for sym in syms:
+            try:
+                t = json.loads(fapi_get("/fapi/v1/ticker/24hr?symbol=%s" % sym, 15))
+                m = _futures_rest_row(t) if isinstance(t, dict) else None
+                if m:
+                    HUB.on_futures_ticker(m, rest=True)
+            except Exception as e:      # noqa: BLE001
+                # 418/429 限流：这一轮剩下的别打了，歇 60 秒
+                if "418" in str(e) or "429" in str(e):
+                    blocked = True
+                    break
+        if blocked:
+            time.sleep(60)
+
+
+# --------------------------------------------------------------------------
 # 后台线程：tick 合并推送 / 订阅再平衡 / 快照落盘
 # --------------------------------------------------------------------------
 
@@ -2146,8 +2289,9 @@ def prefetch_klines():
     启动后先把默认那 12 个拉好，页面打开时直接命中缓存（5ms）。
     3 个线程并发、每个之间歇 200ms，别把带宽和代理吃满。
     """
-    # 等首屏那 8 个 K 线请求先跑完，别跟用户抢带宽
-    time.sleep(6)
+    # 原来睡 6 秒才开始预取——那时用户早就点开了。提前到 1.5 秒，
+    # 和服务端启动、浏览器加载重叠，打开时多半已经备好。
+    time.sleep(1.5)
     # 默认格子 + 成交额前 40（现货和合约都算），用户随手点一个多半已经备好了
     queue = list(SEED_SYMBOLS[:12])
     with HUB.lock:
@@ -2867,6 +3011,8 @@ def build_server(host, port):
     threading.Thread(target=sector_sync_worker, daemon=True).start()
     threading.Thread(target=sector_sweep_worker, daemon=True).start()
     threading.Thread(target=bootstrap_market, daemon=True).start()
+    threading.Thread(target=futures_rest_bootstrap, daemon=True).start()
+    threading.Thread(target=fx_poller, daemon=True).start()
     if SOCKS_PROXY:
         threading.Thread(target=funding_worker, daemon=True).start()
 

@@ -21,13 +21,14 @@ LABELS = {
     "DEFI": "DeFi",
     "META": "元宇宙",
     "TRADFI": "TradFi",
+    "FX": "外汇",
     "CHINESE": "Chinese",
     "PREIPO": "Pre-IPO",
     "PREMARKET": "Pre-Market",
 }
 
 ORDER = ["AI", "L1", "L2", "RWA", "GAME", "MEME", "INFRA", "DEFI", "META",
-         "TRADFI", "PREIPO", "PREMARKET", "CHINESE"]
+         "TRADFI", "FX", "PREIPO", "PREMARKET", "CHINESE"]
 
 # 合约 underlyingSubType -> 我们的 key
 SUB_MAP = {
@@ -68,7 +69,7 @@ TYPE_MAP = {
     "CN_EQUITY": "TRADFI",
     "COMMODITY": "TRADFI",
     "INDEX": "TRADFI",
-    "FX": "TRADFI",
+    "FX": "FX",
     "PREMARKET": "PREIPO",
 }
 
@@ -85,4 +86,9 @@ def keys_from_futures(subtypes, underlying_type=None):
     k = TYPE_MAP.get(underlying_type)
     if k:
         hit.add(k)
+    # 外汇合约单独归一类「外汇」，同时保留 TradFi（它也是传统金融产品，
+    # 这样 TradFi 页签不会漏掉它，crypto 页签又能正确排除它）
+    if underlying_type == "FX":
+        hit.add("FX")
+        hit.add("TRADFI")
     return [k for k in ORDER if k in hit]

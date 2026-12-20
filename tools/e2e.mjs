@@ -2387,7 +2387,7 @@ test('大图：十字光标信息卡（日期/星期 + 明细，配色随主题�
   assertEq(back, 'light', '没切回浅色：' + back);
 });
 
-test('列表工具栏：缩放后 9 个分类标签全部可见（折两行）', async (s) => {
+test('列表工具栏：缩放后 10 个分类标签全部可见（折行）', async (s) => {
   const check = async (w) => {
     await s.send('Emulation.setDeviceMetricsOverride', { width: w, height: 900, deviceScaleFactor: 1, mobile: false });
     await new Promise((r) => setTimeout(r, 900));
@@ -2423,7 +2423,7 @@ test('列表工具栏：缩放后 9 个分类标签全部可见（折两行）',
 
   for (const w of [1600, 1200, 1000, 820]) {
     const r = await check(w);
-    assertEq(r.n, 9, w + ' 下分类标签数量不对：' + r.n);
+    assertEq(r.n, 10, w + ' 下分类标签数量不对：' + r.n);   // 加了「外汇」页签
     assert(r.lastVisible, w + ' 下最后一个标签「' + r.lastText + '」被裁掉');
     assertEq(r.clipped.join(','), '', w + ' 下这些标签被裁：' + r.clipped.join(','));
     assert(r.inside, w + ' 下标签条溢出工具栏（压到表格上）');
@@ -2432,7 +2432,7 @@ test('列表工具栏：缩放后 9 个分类标签全部可见（折两行）',
 
   // 窄到极限时可以滚动，但工具栏不能崩
   const tiny = await check(560);
-  assertEq(tiny.n, 9, '窄屏下标签数量不对');
+  assertEq(tiny.n, 10, '窄屏下标签数量不对');
   assert(tiny.tbH >= 70, '窄屏下工具栏高度异常：' + tiny.tbH);
 
   await s.send('Emulation.clearDeviceMetricsOverride');
@@ -2733,6 +2733,68 @@ test('自选栏：只显示自选，热门榜已移除', async (s) => {
              favs: window.__term.state.favs.length };
   `);
   assert(back.rows > 0, '撤销后自选没恢复');
+});
+
+test('汇率合约：独立「外汇」分类，不在行情流里也能显示', async (s) => {
+  const api = await s.ev(`
+    const d = await (await fetch('/api/market')).json();
+    const fx = d.rows.filter(r => (r.sec || []).includes('FX'));
+    return {
+      label: d.labels.FX,
+      n: fx.length,
+      rows: fx.map(r => ({ s: r.s, l: r.l, sec: r.sec, mkt: r.mkt, q: r.q })),
+    };
+  `);
+  assert(api.n >= 3, '行情里没有汇率合约：' + api.n);
+  assertEq(api.label, '外汇', '板块标签不是外汇：' + api.label);
+  for (const r of api.rows) {
+    assert(r.l > 0, r.s + ' 没有价格');
+    assert(r.sec.includes('TRADFI'), r.s + ' 没保留 TradFi（crypto 页签会误收）');
+    assertEq(r.mkt, 'perp', r.s + ' 不是永续');
+  }
+  const syms = api.rows.map((r) => r.s);
+  assert(syms.some((x) => /JPY/.test(x)), '没找到日元汇率合约：' + syms.join(','));
+
+  const ui = await s.ev(`
+    document.querySelector('#tabs button[data-view="list"]').click();
+    await new Promise(r => setTimeout(r, 1000));
+    const tabs = [...document.querySelectorAll('#list-tab button')].map(b => b.textContent.trim());
+    const chips = [...document.querySelectorAll('#sector-bar .sector-chip')].map(b => b.dataset.sec);
+    const btn = [...document.querySelectorAll('#list-tab button')].find(b => b.textContent.trim() === '外汇');
+    if (btn) { btn.click(); await new Promise(r => setTimeout(r, 800)); }
+    const rows = [...document.querySelectorAll('#tbody-inner .row')].map(r => r.textContent.replace(/\\s+/g, ' '));
+    const all = [...document.querySelectorAll('#list-tab button')].find(b => b.textContent.trim() === '全部');
+    if (all) all.click();
+    await new Promise(r => setTimeout(r, 400));
+    return { tabs, chips, hasTab: !!btn, rows };
+  `);
+  assert(ui.hasTab, '列表页没有「外汇」页签：' + ui.tabs.join(','));
+  assert(ui.chips.includes('FX'), '板块 chip 里没有外汇：' + ui.chips.join(','));
+  assertEq(ui.rows.length, api.n, '外汇页签行数与接口不一致：' + ui.rows.length + ' vs ' + api.n);
+  for (const t of ui.rows) {
+    assert(/USD|JPY|EUR|GBP|BRL/.test(t), '外汇页签里混进了非汇率品种：' + t.slice(0, 40));
+  }
+});
+
+test('行情加载：缓存命中的 K 线秒回，不再卡 1~3 秒', async (s) => {
+  const r = await s.ev(`
+    const t = async (url) => {
+      const t0 = performance.now();
+      const res = await fetch(url);
+      const j = await res.json();
+      return { ms: performance.now() - t0, n: (j.k || []).length, ok: res.ok };
+    };
+    const u = '/api/klines?symbol=ETHUSDT%40f&interval=1m&limit=500';
+    const first = await t(u);
+    const hot = await t(u);
+    const m0 = performance.now();
+    const mr = await fetch('/api/market'); await mr.json();
+    const mms = performance.now() - m0;
+    return { first, hot, mms };
+  `);
+  assert(r.first.ok && r.first.n >= 100, 'K 线接口没返回数据：' + JSON.stringify(r.first));
+  assert(r.hot.ms < 300, `缓存命中的 K 线请求耗时 ${r.hot.ms.toFixed(0)}ms（应 <300）`);
+  assert(r.mms < 500, `行情快照耗时 ${r.mms.toFixed(0)}ms（应 <500）`);
 });
 
 /* ================================================================== 执行 */

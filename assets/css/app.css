@@ -739,7 +739,8 @@ button { cursor: pointer; border: none; background: none; padding: 0; }
   scrollbar-width: none;
 }
 .tab-wrap::-webkit-scrollbar { display: none; }
-.tab-wrap .seg { flex-wrap: nowrap; }
+/* 10 个分类标签在窄屏（浏览器缩放）放不下一行时折成两行，不要横向滚动裁掉 */
+.tab-wrap .seg { flex-wrap: wrap; }
 
 .list-toolbar {
   /* 用「自然换行 + 自动高度」代替固定 38px：
@@ -755,20 +756,6 @@ button { cursor: pointer; border: none; background: none; padding: 0; }
   border-bottom: 1px solid var(--border);
 }
 
-/* 工具栏固定两行（用 order 排，不靠宽度阈值）：
-   第一行 搜索 / 全部·现货·永续 / 股票市场 —— spacer —— 行高·详情·铃铛
-   第二行 9 个分类标签 + 排序 + 计数
-   原来挤成一行，浏览器一缩放 9 个标签就被裁成「Cryp…」；分两行后任何缩放下都完整。 */
-.list-toolbar > .search      { order: 0; }
-.list-toolbar > #list-mkt    { order: 0; }
-.list-toolbar > .vdiv        { order: 0; }
-.list-toolbar > #list-region { order: 0; }
-.list-toolbar > .tb-spacer   { order: 1; }
-.list-toolbar > .chip,
-.list-toolbar > .icon-chip   { order: 2; }
-.list-toolbar > .tab-wrap    { order: 3; }
-.list-toolbar > #list-sort   { order: 4; margin-left: auto; }
-.list-toolbar > #list-count  { order: 5; }
 
 /* 工具栏固定两行（用 order 排，不靠宽度阈值）：
    第一行 搜索 / 全部·现货·永续 / 股票市场 —— spacer —— 行高·详情·铃铛
@@ -1717,7 +1704,7 @@ button.loading { animation: loadPulse 1s ease-in-out infinite; }
 
 
 /* 页签在窄容器里不要被压扁，交给外层横向滚动 */
-.tab-wrap .seg { width: max-content; }
+.tab-wrap .seg { width: auto; max-width: 100%; }
 .seg button { flex: 0 0 auto; }
 
 /* hidden 属性必须真的隐藏（否则会被 .ch-row2 span{display:flex} 覆盖） */

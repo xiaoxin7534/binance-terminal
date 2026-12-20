@@ -250,7 +250,7 @@ export function applyFunding(items) {
 export const SECTOR_KEYS = ['AI', 'L1', 'RWA', 'L2', 'GAME', 'MEME', 'INFRA', 'DEFI', 'META'];
 
 /** 列表页签里"非板块"的那几个（用于板块菜单和 fillSector 判断 key 的类型） */
-export const TAB_KEYS = ['crypto', 'tradfi', 'preipo', 'premarket', 'usdc', 'new', 'chinese'];
+export const TAB_KEYS = ['crypto', 'tradfi', 'fx', 'preipo', 'premarket', 'usdc', 'new', 'chinese'];
 
 export function isTabKey(k) {
   return TAB_KEYS.includes(k);
@@ -267,6 +267,7 @@ export function matchTab(row, tab) {
     case 'new': return !!(row.ln && Date.now() - row.ln < NEW_MS);
     case 'crypto': return !sec.includes('TRADFI') && !sec.includes('PREIPO') && !sec.includes('PREMARKET');
     case 'tradfi': return sec.includes('TRADFI');
+    case 'fx': return sec.includes('FX');
     case 'preipo': return sec.includes('PREIPO');
     case 'premarket': return sec.includes('PREMARKET');
     case 'usdc': return row.q === 'USDC';
