@@ -22,3 +22,10 @@
 - `build.rs`：`winresource::WindowsResource::set_icon("app.ico").compile()` 嵌进 exe 的 `.rsrc`（已验证 7 张图都在）。
 - `desktop.rs`：`ico` crate 解码 + `tao::window::Icon::from_rgba` → `with_window_icon`，日志「窗口图标已设置」。
 - dist 与 zip 已重打。
+
+## 2026-12-23 21:30 · 补程序图标
+
+- `app.ico`：由原版 256 图标（黄底四个菱形）用 Pillow 生成 16/24/32/48/64/128/256 多尺寸。
+- `build.rs`：`winresource::WindowsResource::set_icon("app.ico").compile()` 嵌进 exe 的 `.rsrc`（已验证 7 张图都在）。
+- `desktop.rs`：`ico` crate 解码 + `tao::window::Icon::from_rgba` → `with_window_icon`，日志「窗口图标已设置」。
+- dist 与 zip 已重打。

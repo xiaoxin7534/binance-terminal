@@ -68,6 +68,8 @@ cargo build --release
 
 - 图标：`app.ico`（由原版 256 图标生成的 16~256 多尺寸）通过 `build.rs` + winresource 嵌进 exe 资源，
   同时用 tao `with_window_icon` 设为窗口/任务栏图标。
+- 图标：`app.ico`（由原版 256 图标生成的 16~256 多尺寸）通过 `build.rs` + winresource 嵌进 exe 资源，
+  同时用 tao `with_window_icon` 设为窗口/任务栏图标。
 - 桌面窗口在本沙箱里只验证到「窗口创建 + WebView2 请求首页」，WebView2 渲染进程在沙箱内无法常驻，
   页面完整加载需在真实桌面双击验证；服务模式 + 浏览器已用 e2e 全面验证。
 - 前端仍用 Lightweight Charts；FVG 指标与 Pine 脚本编辑器与原版一致。
