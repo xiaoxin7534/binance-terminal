@@ -24,6 +24,10 @@ include_dir = "0.7"
 wry = "0.58"
 tao = "0.38"
 percent-encoding = "2"
+ico = "0.4"
+
+[build-dependencies]
+winresource = "0.1"
 
 [profile.release]
 opt-level = 2
