@@ -1,0 +1,31 @@
+[package]
+name = "binance-terminal"
+version = "0.1.0"
+edition = "2021"
+
+[[bin]]
+name = "BinanceTerminal"
+path = "src/main.rs"
+
+[dependencies]
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "time", "sync", "signal", "io-util"] }
+axum = "0.8"
+serde = { version = "1", features = ["derive"] }
+serde_json = { version = "1", features = ["preserve_order"] }
+reqwest = { version = "0.12", default-features = false, features = ["socks", "gzip", "deflate", "rustls-tls"] }
+tokio-tungstenite = { version = "0.30", default-features = false, features = ["handshake"] }
+tokio-socks = "0.5"
+tokio-rustls = "0.26"
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
+webpki-roots = "1"
+futures-util = "0.3"
+bytes = "1"
+include_dir = "0.7"
+wry = "0.58"
+tao = "0.38"
+percent-encoding = "2"
+
+[profile.release]
+opt-level = 2
+lto = false
+strip = true
