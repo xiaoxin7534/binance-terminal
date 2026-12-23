@@ -1,8 +1,0 @@
-币安看盘终端 · Rust 版
-========================
-1. 解压后双击 BinanceTerminal.exe 即可（WebView2Loader.dll 必须同目录，不要删）。
-2. 首次启动会建数据目录 %LOCALAPPDATA%\BinanceTerminalRS（缓存/日志 app.log 在里面）。
-3. 代理设置同原版：exe 旁放 proxy.txt（一行 host:port，如 127.0.0.1:10808），
-   或设环境变量 BINANCE_PROXY。
-4. 需要 WebView2 运行时：Win10/11 一般自带（随 Edge）；缺失时去微软官网装 WebView2 Runtime。
-5. 只想用浏览器看：BinanceTerminal.exe --server --port 8848，然后打开 http://127.0.0.1:8848/
