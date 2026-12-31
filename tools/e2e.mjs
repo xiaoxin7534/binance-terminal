@@ -2736,7 +2736,8 @@ test('FVG 0.618 二次回踩警报：全市场扫描出活跃命中（做多/做
     const read = () => [...document.querySelectorAll('#fa-list .fa-row')].map(r => map.get(r.dataset.key)).filter(Boolean);
     const qvBtn = document.querySelector('#fa-sort button[data-sort="qv"]');
     const rcBtn = document.querySelector('#fa-sort button[data-sort="recent"]');
-    if (!qvBtn || !rcBtn) return { none: true };
+    const dsBtn = document.querySelector('#fa-sort button[data-sort="dist"]');
+    if (!qvBtn || !rcBtn || !dsBtn) return { none: true };
     if (!qvBtn.classList.contains('on')) qvBtn.click();
     await new Promise(r => setTimeout(r, 250));
     const a = read();
@@ -2749,9 +2750,21 @@ test('FVG 0.618 二次回踩警报：全市场扫描出活跃命中（做多/做
     const saved2 = window.__term.state.fvgAlert.sort;
     const stored = JSON.parse(localStorage.getItem('binance-terminal.v1') || '{}').fvgAlert || {};
     const label2 = rcBtn.textContent;
+    // 距 0.618 远近：按 |现价-0.618|/0.618 的百分比由近到远
+    dsBtn.click();
+    await new Promise(r => setTimeout(r, 450));
+    const c = read();
+    const distOf = (h) => Math.abs((h.price - h.level) / h.level);
+    const distAsc = c.every((h, i) => i === 0 || distOf(c[i - 1]) <= distOf(h) + 1e-12);
+    const saved3 = window.__term.state.fvgAlert.sort;
+    const stored3 = (JSON.parse(localStorage.getItem('binance-terminal.v1') || '{}').fvgAlert || {}).sort;
+    const label3 = dsBtn.textContent;
+    const heads = [...document.querySelectorAll('.fa-thead span')].map(x => x.textContent.trim());
+    const distCells = [...document.querySelectorAll('#fa-list .fa-row')].map(r => (r.children[4] || {}).textContent || '');
     qvBtn.click();
     await new Promise(r => setTimeout(r, 200));
-    return { none: false, qvDesc, recentAsc, saved1, saved2, storedSort: stored.sort, label2, n: a.length };
+    return { none: false, qvDesc, recentAsc, saved1, saved2, storedSort: stored.sort, label2,
+             distAsc, saved3, stored3, label3, heads, distCells, n: a.length };
   `);
   assert(!sort.none, 'FVG 警报面板缺少排序按钮');
   assert(sort.qvDesc, '默认没有按成交额从大到小排序');
@@ -2760,6 +2773,12 @@ test('FVG 0.618 二次回踩警报：全市场扫描出活跃命中（做多/做
   assertEq(sort.storedSort, 'recent', '排序选择没写进 localStorage');
   assert(sort.recentAsc, '切到「最近回踩」后没有按回踩时间排序');
   assert(/↓/.test(sort.label2), '当前排序列没有箭头标识：' + sort.label2);
+  assertEq(sort.saved3, 'dist', '切到距 0.618 远近后状态没更新');
+  assertEq(sort.stored3, 'dist', '距 0.618 排序没写进 localStorage');
+  assert(sort.distAsc, '「距0.618」没有按现价到 0.618 位的距离由近到远排序');
+  assert(/↑/.test(sort.label3), '距 0.618 排序没有由近到远箭头：' + sort.label3);
+  assert(sort.heads.includes('距0.618'), '表头缺少「距0.618」列：' + sort.heads.join(','));
+  assert(sort.distCells.length > 0 && sort.distCells.every(t => /^[+-]?\d+\.\d{2}%$/.test(t)), '距离列格式不对：' + sort.distCells.slice(0, 5).join(','));
 
   // 点第一行：跳大图 + 自动切到警报周期 + 画出 0.618 位
   const jump = await s.ev(`
