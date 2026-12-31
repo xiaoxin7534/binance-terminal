@@ -61,7 +61,7 @@ const DEFAULTS = {
   sort: { key: 'qv', dir: -1 },
   alert: { on: false, thr: 0.05, sys: false },   // 资金费率告警：绝对值 ≥ thr% 时提醒，sys=系统通知
   // FVG 0.618 二次回踩警报：全品种后台扫描，on=开启，iv=扫描周期，sys=系统通知，sound=提示音
-  fvgAlert: { on: true, iv: '15m', sys: false, sound: true },
+  fvgAlert: { on: true, iv: '15m', sys: false, sound: true, sort: 'qv' },
 };
 
 /** 老版本只有 favs 数组，升级时包成第一个分组 */
@@ -158,7 +158,7 @@ export function save() {
         selected: state.selected, mkt: state.mkt, tab: state.tab, sector: state.sector,
         region: state.region, notify: state.notify, cvd: state.cvd,
         gridSector: state.gridSector, colOrder: state.colOrder, sort: state.sort,
-        alert: state.alert, uiV: 3,
+        alert: state.alert, fvgAlert: state.fvgAlert, uiV: 3,
         listDetailOpen: state.listDetailOpen, detailWidth: state.detailWidth,
         bcDetailWidth: state.bcDetailWidth,
         rowH: state.rowH,

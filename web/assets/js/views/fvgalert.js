@@ -14,7 +14,7 @@ import { api } from '../core/api.js';
 import { beep } from '../core/beep.js';
 import { fmtPrice, fmtCompact } from '../core/fmt.js';
 
-const IV_OPTS = ['5m', '15m', '1h', '4h'];
+const IV_OPTS = ['5m', '15m', '1h', '4h', '1d'];
 const MAX_ROWS = 200;
 
 const dirLabel = (d) => (d === 'bull' ? '做多' : '做空');
@@ -40,11 +40,12 @@ export class FvgAlerts {
     this.freshKeys = new Set();
     this.loaded = false;
 
-    if (!state.fvgAlert) state.fvgAlert = { on: true, iv: '15m', sys: false, sound: true };
+    if (!state.fvgAlert) state.fvgAlert = { on: true, iv: '15m', sys: false, sound: true, sort: 'qv' };
     const cfg = state.fvgAlert;
     if (!IV_OPTS.includes(cfg.iv)) cfg.iv = '15m';
     if (typeof cfg.on !== 'boolean') cfg.on = true;
     if (typeof cfg.sound !== 'boolean') cfg.sound = true;
+    if (cfg.sort !== 'recent' && cfg.sort !== 'qv') cfg.sort = 'qv';
 
     this.listEl = root.querySelector('#fa-list');
     this.onEl = root.querySelector('#fa-on');
@@ -52,6 +53,7 @@ export class FvgAlerts {
     this.soundEl = root.querySelector('#fa-sound');
     this.countEl = root.querySelector('#fa-count');
     this.ivBar = root.querySelector('#fa-iv');
+    this.sortBar = root.querySelector('#fa-sort');
 
     this.onEl.addEventListener('change', () => {
       cfg.on = this.onEl.checked;
@@ -93,6 +95,19 @@ export class FvgAlerts {
         this.syncUI();
         this.render();
         this.updateBadge();
+      });
+    }
+
+    if (this.sortBar) {
+      this.sortBar.addEventListener('click', (e) => {
+        const b = e.target.closest('button[data-sort]');
+        if (!b) return;
+        const v = b.dataset.sort === 'recent' ? 'recent' : 'qv';
+        if (cfg.sort === v) return;
+        cfg.sort = v;
+        if (save) save();
+        this.syncUI();
+        this.render();
       });
     }
 
@@ -142,8 +157,25 @@ export class FvgAlerts {
     });
 
     this.syncUI();
-    this.pushConfig();
-    this.refresh();
+    this.init();
+  }
+
+  /** 启动时先读服务端配置：老版本没把 fvgAlert 写进 localStorage，直接推本地默认会覆盖用户选好的周期 */
+  async init() {
+    const d = await api.fvgScan();
+    if (d && d.iv && IV_OPTS.includes(d.iv)) {
+      const cfg = state.fvgAlert;
+      if (cfg.iv !== d.iv || (typeof d.on === 'boolean' && cfg.on !== d.on)) {
+        cfg.iv = d.iv;
+        if (typeof d.on === 'boolean') cfg.on = d.on;
+        if (save) save();
+      }
+      this.applyState(d, null);
+      this.pushConfig();
+    } else {
+      this.pushConfig();
+      this.refresh();
+    }
   }
 
   pushConfig() {
@@ -220,6 +252,13 @@ export class FvgAlerts {
         b.classList.toggle('on', b.dataset.iv === cfg.iv);
       });
     }
+    if (this.sortBar) {
+      this.sortBar.querySelectorAll('button[data-sort]').forEach((b) => {
+        const on = b.dataset.sort === cfg.sort;
+        b.classList.toggle('on', on);
+        b.textContent = (b.dataset.sort === 'recent' ? '最近回踩' : '成交额') + (on ? ' ↓' : '');
+      });
+    }
   }
 
   updateBadge() {
@@ -272,7 +311,7 @@ export class FvgAlerts {
       this.countEl.textContent = '已关闭';
       return;
     }
-    if (this.scanning) {
+    if (this.scanning && !this.hits.length) {
       const prog = this.total ? `${this.done}/${this.total}` : '';
       this.countEl.textContent = `扫描中 ${prog}`.trim();
       return;
@@ -281,7 +320,7 @@ export class FvgAlerts {
       this.countEl.textContent = '读取中…';
       return;
     }
-    this.countEl.textContent = `${this.hits.length} 个活跃 · ${cfg.iv}`;
+    this.countEl.textContent = `${this.hits.length} 个活跃 · ${cfg.iv}${this.scanning ? ' · 刷新中' : ''}`;
   }
 
   render() {
@@ -307,9 +346,16 @@ export class FvgAlerts {
       return;
     }
 
+    const byRecent = cfg.sort === 'recent';
     const rows = this.hits.slice().sort((a, b) => {
-      if (a.bars_since !== b.bars_since) return a.bars_since - b.bars_since;
-      return (b.qv || 0) - (a.qv || 0);
+      if (byRecent) {
+        if (a.bars_since !== b.bars_since) return a.bars_since - b.bars_since;
+        return (b.qv || 0) - (a.qv || 0);
+      }
+      // 默认按 24h 成交额（流动性）从大到小；成交额相同再看谁刚回踩
+      const dq = (b.qv || 0) - (a.qv || 0);
+      if (dq !== 0) return dq;
+      return a.bars_since - b.bars_since;
     }).slice(0, MAX_ROWS);
 
     this.listEl.innerHTML = rows.map((h) => {

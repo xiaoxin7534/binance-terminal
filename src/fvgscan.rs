@@ -16,7 +16,7 @@ use serde::Serialize;
 use serde_json::{json, Value};
 use std::collections::{HashMap, HashSet};
 
-pub const SCAN_IVS: [&str; 4] = ["5m", "15m", "1h", "4h"];
+pub const SCAN_IVS: [&str; 5] = ["5m", "15m", "1h", "4h", "1d"];
 const LOOKBACK: usize = 500;
 const FIB: f64 = 0.618;
 const RECENT_BARS: usize = 3;

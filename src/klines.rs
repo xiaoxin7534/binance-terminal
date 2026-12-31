@@ -89,6 +89,7 @@ pub struct Klines {
     seen_symbols: Mutex<HashSet<String>>,
     notify: Notify,
     scan_gate: AsyncMutex<f64>,
+    scan_inflight: Mutex<HashSet<String>>,
 }
 
 fn read_disk(key: &str) -> Option<KEntry> {
@@ -227,6 +228,7 @@ impl Klines {
             seen_symbols: Mutex::new(HashSet::new()),
             notify: Notify::new(),
             scan_gate: AsyncMutex::new(0.0),
+            scan_inflight: Mutex::new(HashSet::new()),
         }
     }
 
@@ -293,7 +295,9 @@ impl Klines {
         })
     }
 
-    /// 全市场扫描专用：首次只拉 limit 根（省权重），真正需要访问币安时按全局节拍排队
+    /// 全市场扫描专用：
+    /// - 有缓存就直接返回（哪怕略旧），过期刷新放到后台按全局节拍慢慢补，不阻塞扫描轮次
+    /// - 完全没有缓存时才同步拉取（首次预热 / 新上市品种）
     pub fn get_scan<'a>(
         self: &'a Arc<Self>,
         http: &'a Arc<Http>,
@@ -303,9 +307,46 @@ impl Klines {
         limit: usize,
     ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<Vec<Bar>, String>> + Send + 'a>> {
         Box::pin(async move {
-            // 扫描缓存按周期刷新：每根 K 线收线后补一次真实 OHLC，其余时间靠实时价修补当前 K 线
+            let key = key_of(perp, sym, iv);
             let step_sec = iv_ms(iv) / 1000.0;
             let ttl = (step_sec * 0.9).max(60.0);
+            let now = now_secs();
+
+            let mut ent = self.map.lock().unwrap().get(&key).cloned();
+            if let Some(e) = &ent {
+                if !bars_match_iv(&e.bars, iv) {
+                    self.map.lock().unwrap().remove(&key);
+                    ent = None;
+                }
+            }
+            if ent.is_none() {
+                if let Some(e) = read_disk(&key) {
+                    if bars_match_iv(&e.bars, iv) {
+                        self.map.lock().unwrap().insert(key.clone(), e.clone());
+                        ent = Some(e);
+                    }
+                }
+            }
+            if let Some(e) = ent {
+                if e.bars.len() >= 50 {
+                    if now - e.ts >= ttl {
+                        let spawn = self.scan_inflight.lock().unwrap().insert(key.clone());
+                        if spawn {
+                            let this = self.clone();
+                            let h = http.clone();
+                            let (p, s2, i2, k2) = (perp, sym.to_string(), iv.to_string(), key.clone());
+                            tokio::spawn(async move {
+                                let _ = this
+                                    .get_inner(&h, p, &s2, &i2, limit, true, false, limit.max(1), true, Some(ttl))
+                                    .await;
+                                this.scan_inflight.lock().unwrap().remove(&k2);
+                            });
+                        }
+                    }
+                    let n = e.bars.len();
+                    return Ok(e.bars[n.saturating_sub(limit)..].to_vec());
+                }
+            }
             self.get_inner(http, perp, sym, iv, limit, true, false, limit.max(1), true, Some(ttl)).await
         })
     }
