@@ -2682,6 +2682,7 @@ test('FVG 0.618 二次回踩警报：全市场扫描出活跃命中（做多/做
     return d;
   `);
   assert(api && api.on, 'FVG 扫描没有开启');
+  assert(Array.isArray(api.ivs) && api.ivs.includes('1d'), '扫描周期里没有日线 1d：' + (api.ivs || []).join(','));
   assert(Array.isArray(api.hits) && api.hits.length > 0, '扫描完成但没有活跃命中');
   const dirs = new Set();
   for (const h of api.hits) {
@@ -2715,15 +2716,50 @@ test('FVG 0.618 二次回踩警报：全市场扫描出活跃命中（做多/做
       badgeHidden: document.querySelector('#fvg-badge').classList.contains('hidden'),
       firstKey: rows[0] ? rows[0].dataset.key : null,
       firstText: rows[0] ? rows[0].textContent.replace(/\\s+/g, ' ').trim() : '',
+      ivBtns: [...document.querySelectorAll('#fa-iv button')].map(b => b.dataset.iv),
     };
   `);
   assert(!ui.none, '顶栏没有 FVG 警报按钮');
   assert(ui.open, 'FVG 警报面板没打开');
+  assert(ui.ivBtns.includes('1d'), '面板周期按钮里没有 1d：' + ui.ivBtns.join(','));
   assert(ui.rows > 0 && ui.rows === Math.min(ui.hits, 200), '列表行数和命中数对不上：' + ui.rows + ' / ' + ui.hits);
   assert(/个活跃/.test(ui.count), '面板计数文案不对：' + ui.count);
   assert(!ui.badgeHidden && ui.badge !== '', '顶栏角标没显示命中数');
   assert(/做多|做空/.test(ui.firstText) && /第 \d+ 次/.test(ui.firstText), '列表行内容不完整：' + ui.firstText);
   assert(ui.firstKey, '列表行缺少 data-key');
+
+  // 排序：默认按成交额从大到小；切到「最近回踩」按回踩时间排；选择写进状态
+  const sort = await s.ev(`
+    const fa = window.__term.fvgAlerts;
+    const keyOf = h => h.s + '|' + h.iv + '|' + h.dir + '|' + h.start;
+    const map = new Map(fa.hits.map(h => [keyOf(h), h]));
+    const read = () => [...document.querySelectorAll('#fa-list .fa-row')].map(r => map.get(r.dataset.key)).filter(Boolean);
+    const qvBtn = document.querySelector('#fa-sort button[data-sort="qv"]');
+    const rcBtn = document.querySelector('#fa-sort button[data-sort="recent"]');
+    if (!qvBtn || !rcBtn) return { none: true };
+    if (!qvBtn.classList.contains('on')) qvBtn.click();
+    await new Promise(r => setTimeout(r, 250));
+    const a = read();
+    const qvDesc = a.every((h, i) => i === 0 || (a[i - 1].qv || 0) >= (h.qv || 0));
+    const saved1 = window.__term.state.fvgAlert.sort;
+    rcBtn.click();
+    await new Promise(r => setTimeout(r, 450));
+    const b = read();
+    const recentAsc = b.every((h, i) => i === 0 || b[i - 1].bars_since <= h.bars_since);
+    const saved2 = window.__term.state.fvgAlert.sort;
+    const stored = JSON.parse(localStorage.getItem('binance-terminal.v1') || '{}').fvgAlert || {};
+    const label2 = rcBtn.textContent;
+    qvBtn.click();
+    await new Promise(r => setTimeout(r, 200));
+    return { none: false, qvDesc, recentAsc, saved1, saved2, storedSort: stored.sort, label2, n: a.length };
+  `);
+  assert(!sort.none, 'FVG 警报面板缺少排序按钮');
+  assert(sort.qvDesc, '默认没有按成交额从大到小排序');
+  assertEq(sort.saved1, 'qv', '默认排序状态不是成交额');
+  assertEq(sort.saved2, 'recent', '切到最近回踩后状态没更新');
+  assertEq(sort.storedSort, 'recent', '排序选择没写进 localStorage');
+  assert(sort.recentAsc, '切到「最近回踩」后没有按回踩时间排序');
+  assert(/↓/.test(sort.label2), '当前排序列没有箭头标识：' + sort.label2);
 
   // 点第一行：跳大图 + 自动切到警报周期 + 画出 0.618 位
   const jump = await s.ev(`
