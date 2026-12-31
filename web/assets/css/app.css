@@ -3407,7 +3407,7 @@ html[data-theme="mac"] .bc-draw button.on {
   backdrop-filter: blur(2px);
 }
 .fa-box {
-  width: min(940px, calc(100vw - 40px));
+  width: min(1040px, calc(100vw - 40px));
   height: min(700px, calc(100vh - 70px));
   display: flex;
   flex-direction: column;
@@ -3436,7 +3436,7 @@ html[data-theme="mac"] .bc-draw button.on {
 .fa-thead,
 .fa-row {
   display: grid;
-  grid-template-columns: 1.4fr .62fr .95fr .62fr .48fr .9fr .72fr .95fr;
+  grid-template-columns: 1.3fr .56fr .92fr .88fr .72fr .55fr .44fr .72fr .92fr;
   gap: 8px;
   align-items: center;
   padding: 0 14px;
@@ -3494,6 +3494,9 @@ html[data-theme="mac"] .bc-draw button.on {
 .fa-dir.bear { color: var(--down); background: var(--down-fill); }
 .fa-num { font-family: var(--mono); text-align: right; font-size: 11px; white-space: nowrap; }
 .fa-num.muted { color: var(--muted); }
+.fa-num.up { color: var(--up); }
+.fa-num.down { color: var(--down); }
+.fa-num.flat { color: var(--muted); }
 .fa-iv { font-family: var(--mono); text-align: right; font-size: 10.5px; color: var(--muted); }
 .fa-t { font-family: var(--mono); text-align: right; font-size: 10.5px; color: var(--muted); white-space: nowrap; }
 .fa-foot {

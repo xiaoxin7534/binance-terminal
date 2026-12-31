@@ -45,7 +45,7 @@ export class FvgAlerts {
     if (!IV_OPTS.includes(cfg.iv)) cfg.iv = '15m';
     if (typeof cfg.on !== 'boolean') cfg.on = true;
     if (typeof cfg.sound !== 'boolean') cfg.sound = true;
-    if (cfg.sort !== 'recent' && cfg.sort !== 'qv') cfg.sort = 'qv';
+    if (!['qv', 'recent', 'dist'].includes(cfg.sort)) cfg.sort = 'qv';
 
     this.listEl = root.querySelector('#fa-list');
     this.onEl = root.querySelector('#fa-on');
@@ -102,7 +102,7 @@ export class FvgAlerts {
       this.sortBar.addEventListener('click', (e) => {
         const b = e.target.closest('button[data-sort]');
         if (!b) return;
-        const v = b.dataset.sort === 'recent' ? 'recent' : 'qv';
+        const v = ['qv', 'recent', 'dist'].includes(b.dataset.sort) ? b.dataset.sort : 'qv';
         if (cfg.sort === v) return;
         cfg.sort = v;
         if (save) save();
@@ -253,10 +253,12 @@ export class FvgAlerts {
       });
     }
     if (this.sortBar) {
+      const names = { qv: '成交额', recent: '最近回踩', dist: '距0.618' };
       this.sortBar.querySelectorAll('button[data-sort]').forEach((b) => {
         const on = b.dataset.sort === cfg.sort;
         b.classList.toggle('on', on);
-        b.textContent = (b.dataset.sort === 'recent' ? '最近回踩' : '成交额') + (on ? ' ↓' : '');
+        // 成交额 / 最近回踩是越新越大在前（↓）；距 0.618 是越近越前（↑）
+        b.textContent = (names[b.dataset.sort] || b.dataset.sort) + (on ? (b.dataset.sort === 'dist' ? ' ↑' : ' ↓') : '');
       });
     }
   }
@@ -346,10 +348,17 @@ export class FvgAlerts {
       return;
     }
 
-    const byRecent = cfg.sort === 'recent';
+    const mode = cfg.sort === 'recent' ? 'recent' : cfg.sort === 'dist' ? 'dist' : 'qv';
+    const distOf = (h) => (h.level ? Math.abs((h.price - h.level) / h.level) : Infinity);
     const rows = this.hits.slice().sort((a, b) => {
-      if (byRecent) {
+      if (mode === 'recent') {
         if (a.bars_since !== b.bars_since) return a.bars_since - b.bars_since;
+        return (b.qv || 0) - (a.qv || 0);
+      }
+      if (mode === 'dist') {
+        // 按现价距 0.618 位的百分比由近到远；一样近再看成交额
+        const dd = distOf(a) - distOf(b);
+        if (dd !== 0) return dd;
         return (b.qv || 0) - (a.qv || 0);
       }
       // 默认按 24h 成交额（流动性）从大到小；成交额相同再看谁刚回踩
@@ -362,13 +371,16 @@ export class FvgAlerts {
       const dp = dpOf(h.s);
       const cls = h.dir === 'bull' ? 'bull' : 'bear';
       const fresh = this.freshKeys.has(hitKey(h)) ? ' fresh' : '';
+      const distPct = h.level ? ((h.price - h.level) / h.level) * 100 : 0;
+      const distTxt = (distPct > 0 ? '+' : '') + distPct.toFixed(2) + '%';
       return `<div class="fa-row${fresh}" data-key="${hitKey(h)}">
         <span class="fa-sym">${h.b}<i>${h.mkt === 'perp' ? '永续' : '现货'}</i></span>
         <span class="fa-dir ${cls}">${dirLabel(h.dir)}</span>
         <span class="fa-num">${fmtPrice(h.level, dp)}</span>
+        <span class="fa-num">${fmtPrice(h.price, dp)}</span>
+        <span class="fa-num ${distPct > 0 ? 'up' : distPct < 0 ? 'down' : 'flat'}">${distTxt}</span>
         <span class="fa-num">第 ${h.touches} 次</span>
         <span class="fa-iv">${h.iv}</span>
-        <span class="fa-num">${fmtPrice(h.price, dp)}</span>
         <span class="fa-num muted">${fmtCompact(h.qv)}</span>
         <span class="fa-t">${fmtTouchTime(h.last_touch)}</span>
       </div>`;
