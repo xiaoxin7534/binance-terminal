@@ -2661,6 +2661,144 @@ test('行情加载：缓存命中的 K 线秒回，不再卡 1~3 秒', async (s)
   assert(r.mms < 500, `行情快照耗时 ${r.mms.toFixed(0)}ms（应 <500）`);
 });
 
+test('FVG 0.618 二次回踩警报：全市场扫描出活跃命中（做多/做空）', async (s) => {
+  const has = await s.ev(`
+    const r = await fetch('/api/fvgscan');
+    if (!r.ok) return false;
+    const d = await r.json();
+    return d && Array.isArray(d.ivs);
+  `);
+  if (!has) { console.log('    （当前服务端没有 /api/fvgscan，跳过）'); return; }
+  const errBefore = s.errors.length;
+
+  const api = await s.ev(`
+    const t0 = Date.now();
+    let d = null;
+    while (Date.now() - t0 < 25000) {
+      d = await (await fetch('/api/fvgscan')).json();
+      if (d.on && !d.scanning && d.hits && d.hits.length) break;
+      await new Promise(r => setTimeout(r, 500));
+    }
+    return d;
+  `);
+  assert(api && api.on, 'FVG 扫描没有开启');
+  assert(Array.isArray(api.hits) && api.hits.length > 0, '扫描完成但没有活跃命中');
+  const dirs = new Set();
+  for (const h of api.hits) {
+    assert(h.b && h.s && h.iv, '命中缺少品种/周期：' + JSON.stringify(h).slice(0, 80));
+    assert(h.dir === 'bull' || h.dir === 'bear', '方向不是 bull/bear：' + h.dir);
+    assert(h.touches >= 2, '命中回踩次数 < 2：' + h.touches);
+    assert(h.bars_since >= 0 && h.bars_since <= 3, '最近回踩不在最近 3 根内：' + h.bars_since);
+    assert(h.top > h.bot && h.level > h.bot && h.level < h.top, '0.618 位不在缺口内：' + JSON.stringify(h));
+    const want = h.dir === 'bull'
+      ? h.top - 0.618 * (h.top - h.bot)
+      : h.bot + 0.618 * (h.top - h.bot);
+    assert(Math.abs(h.level - want) <= Math.abs(want) * 1e-9 + 1e-12, '0.618 位计算不对：' + h.level + ' vs ' + want);
+    if (h.dir === 'bull') assert(h.price >= h.level - h.tol, '看涨命中现价跌破了 0.618');
+    else assert(h.price <= h.level + h.tol, '看跌命中现价站上了 0.618');
+    dirs.add(h.dir);
+  }
+
+  const ui = await s.ev(`
+    const btn = document.querySelector('#btn-fvgalert');
+    if (!btn) return { none: true };
+    btn.click();
+    await new Promise(r => setTimeout(r, 1200));
+    const fa = window.__term.fvgAlerts;
+    const rows = [...document.querySelectorAll('#fa-list .fa-row')];
+    return {
+      open: fa.isOpen(),
+      hits: fa.hits.length,
+      rows: rows.length,
+      count: (document.querySelector('#fa-count') || {}).textContent || '',
+      badge: (document.querySelector('#fvg-badge') || {}).textContent || '',
+      badgeHidden: document.querySelector('#fvg-badge').classList.contains('hidden'),
+      firstKey: rows[0] ? rows[0].dataset.key : null,
+      firstText: rows[0] ? rows[0].textContent.replace(/\\s+/g, ' ').trim() : '',
+    };
+  `);
+  assert(!ui.none, '顶栏没有 FVG 警报按钮');
+  assert(ui.open, 'FVG 警报面板没打开');
+  assert(ui.rows > 0 && ui.rows === Math.min(ui.hits, 200), '列表行数和命中数对不上：' + ui.rows + ' / ' + ui.hits);
+  assert(/个活跃/.test(ui.count), '面板计数文案不对：' + ui.count);
+  assert(!ui.badgeHidden && ui.badge !== '', '顶栏角标没显示命中数');
+  assert(/做多|做空/.test(ui.firstText) && /第 \d+ 次/.test(ui.firstText), '列表行内容不完整：' + ui.firstText);
+  assert(ui.firstKey, '列表行缺少 data-key');
+
+  // 点第一行：跳大图 + 自动切到警报周期 + 画出 0.618 位
+  const jump = await s.ev(`
+    const fa = window.__term.fvgAlerts;
+    const row = document.querySelector('#fa-list .fa-row');
+    const hit = fa.hits.find(h => (h.s + '|' + h.iv + '|' + h.dir + '|' + h.start) === row.dataset.key);
+    row.click();
+    await new Promise(r => setTimeout(r, 3200));
+    const big = window.__term.big;
+    const c = big.cell;
+    const st = c && c.fvgOverlay ? c.fvgOverlay._state : null;
+    const dr = st && st.drawings ? st.drawings : [];
+    return {
+      hit: hit && { s: hit.s, iv: hit.iv, dir: hit.dir, level: hit.level, start: hit.start },
+      open: big.isOpen(), sym: big.symbol, iv: big.interval,
+      focus: c ? c.fvgFocus : null,
+      types: dr.map(d => d.type),
+      label: (dr.find(d => d.type === 'fvg618') || {}).label || '',
+      level: (dr.find(d => d.type === 'fvg618') || {}).price,
+      panelOpen: fa.isOpen(),
+      bars: c ? c.times.length : 0,
+    };
+  `);
+  assert(jump.open && jump.hit, '点击警报行没有打开大图');
+  assertEq(jump.sym, jump.hit.s, '大图品种和警报不一致');
+  assertEq(jump.iv, jump.hit.iv, '大图周期没切到警报周期');
+  assert(!jump.panelOpen, '点击后警报面板应该收起');
+  assert(jump.bars > 50, '大图没加载 K 线：' + jump.bars);
+  assert(jump.focus && Math.abs(jump.focus.level - jump.hit.level) < 1e-12, '大图没有定位到对应缺口的 0.618 位');
+  assert(jump.types.includes('fvg618') && jump.types.includes('fvgzone'), '图上没画出 0.618 线/缺口框：' + jump.types.join(','));
+  assert(/FVG 0\.618/.test(jump.label) && (jump.hit.dir === 'bull' ? /做多/.test(jump.label) : /做空/.test(jump.label)),
+    '0.618 标签不对：' + jump.label);
+  assert(Math.abs(jump.level - jump.hit.level) < 1e-12, '画出的 0.618 价格和命中不一致');
+
+  await s.ev(`
+    document.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true }));
+    await new Promise(r => setTimeout(r, 700));
+    return 1;
+  `);
+  assertEq(s.errors.length, errBefore, 'FVG 警报流程出现 JS 报错：' + s.errors.slice(errBefore).join(' | '));
+});
+
+test('FVG 0.618 二次回踩警报：新触发弹提示，行高亮', async (s) => {
+  const has = await s.ev(`return (await fetch('/api/fvgscan')).ok;`);
+  if (!has) { console.log('    （当前服务端没有 /api/fvgscan，跳过）'); return; }
+  const r = await s.ev(`
+    const fa = window.__term.fvgAlerts;
+    const orig = fa.hits.slice();
+    if (!orig.length) return { none: true };
+    const hit = orig[0];
+    fa.open();
+    await new Promise(r => setTimeout(r, 400));
+    const payload = { on: true, iv: window.__term.state.fvgAlert.iv, hits: orig, scanning: false, done: 1, total: 1, ts: Date.now() / 1000 };
+    fa.applyState(payload, [hit]);
+    await new Promise(r => setTimeout(r, 250));
+    const toastEl = document.querySelector('.toast');
+    const out = {
+      toast: toastEl ? toastEl.textContent.trim() : '',
+      shown: toastEl ? toastEl.classList.contains('show') : false,
+      freshRows: document.querySelectorAll('#fa-list .fa-row.fresh').length,
+      freshKeys: fa.freshKeys.size,
+    };
+    // 还原状态，避免影响后续用例
+    fa.applyState(payload, null);
+    fa.close();
+    await new Promise(r => setTimeout(r, 100));
+    return out;
+  `);
+  if (r.none) { console.log('    （暂无活跃命中，跳过）'); return; }
+  assert(r.shown, '新触发没有弹页面提示');
+  assert(/FVG 0\.618 二次回踩/.test(r.toast), '提示文案不对：' + r.toast);
+  assert(/看大图/.test(r.toast), '提示里没有「看大图」操作：' + r.toast);
+  assert(r.freshRows >= 1 && r.freshKeys >= 1, '新触发行没有高亮：rows=' + r.freshRows + ' keys=' + r.freshKeys);
+});
+
 /* ================================================================== 执行 */
 const server = await checkServer();
 const bin = findChrome();
