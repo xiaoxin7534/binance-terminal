@@ -29,3 +29,22 @@
 - `build.rs`：`winresource::WindowsResource::set_icon("app.ico").compile()` 嵌进 exe 的 `.rsrc`（已验证 7 张图都在）。
 - `desktop.rs`：`ico` crate 解码 + `tao::window::Icon::from_rgba` → `with_window_icon`，日志「窗口图标已设置」。
 - dist 与 zip 已重打。
+
+## 2026-12-31 · 新增 FVG 0.618 二次回踩警报（全市场扫描）
+
+需求：行情图里价格两次触摸 FVG 的 0.618 位 → 给所有品种做双向警报，100% 高效率扫描并提醒。
+
+- 后端新增 `src/fvgscan.rs`：全市场（现货 + 永续，约 1785 个交易对）后台扫描。
+  - FVG 规则与 `fvg-ind.js` 一致（Full Fill 失效）；镜像 0.618：看涨 `top-0.618*(top-bot)`，看跌 `bot+0.618*(top-bot)`。
+  - 触碰 = K 线区间进入 0.618±tol 带；离开带回回踩一侧才允许下一次计数；命中要求 touches≥2、bars_since≤3、现价未破 0.618。
+  - 质量过滤：缺口高度 ≥0.5×ATR；tol = max(6%H, min(10%ATR, 15%H))；同 base 同方向按成交额去重。
+  - 高效：复用 K 线缓存；`klines.rs` 加 `get_scan`（首次只拉 500 根 + 全局 10 次/秒节拍 + 扫描 TTL=0.9×周期）；
+    实时价修补当前 K 线（新 K 线补一根）；每轮约 7 秒，扫描中每 1 秒滚动发布；首次建基线不提醒，新缺口才推 SSE。
+  - 配置/已见缺口持久化 `cache/fvgscan.json`；周期 5m/15m/1h/4h（默认 15m）。
+  - 接口：`GET/POST /api/fvgscan`；SSE `fvg`（新触发含 fresh）、`fvgp`（进度）；`/api/status` 带 fvg 摘要。
+- 前端：`core/beep.js`（抽共用蜂鸣）、`views/fvgalert.js`（面板 + 角标 + toast/蜂鸣/系统通知 + 点击跳大图）、
+  `core/fvg-overlay.js`（fvg618 虚线 + fvgzone 高亮框 + 标签）、`cell.js`（fvgFocus 随品种/周期清除）、
+  `store.js`（fvgAlert 默认开/15m/提示音开）、`api.js`、`app.js`（SSE 接入、openFvgAlert、Esc）、`index.html`/`app.css`。
+- 验证：原版 e2e 增加 2 条 FVG 警报用例（旧服务端无接口自动跳过），Rust 服务端 **55/55 通过**；
+  实测 15m 全市场活跃命中约 60~70 个，过滤后新触发约 1~3 次/分钟。
+- dist/BinanceTerminal.exe 与 zip 已更新。

@@ -182,6 +182,7 @@ export class Cell {
     this.fvgLines = [];
     this.fvgOverlay = null;
     this.fvgState = null;
+    this.fvgFocus = null;     // 从 FVG 警报跳转过来时，高亮对应缺口的 0.618 位
     this.fvgTimer = 0;
     this.reqId = 0;
     this.legendIdx = -1;
@@ -549,6 +550,7 @@ export class Cell {
   setSymbol(sym) {
     if (this.symbol === sym) return;
     this.symbol = sym;
+    this.fvgFocus = null;
     this.ready = false;
     this.autoFit = true;
     this.failCount = 0;
@@ -586,6 +588,7 @@ export class Cell {
     if (this.interval === iv) return;
     const wasIntraday = isIntradayIv(this.interval);
     this.interval = iv;
+    this.fvgFocus = null;
     this.autoFit = true;
     this.noMore = false;
     this.loadingMore = false;
@@ -972,21 +975,48 @@ export class Cell {
       try { ln.series.setData(data); } catch (e) { /* ignore */ }
     }
 
+    // 从警报跳转进来时，把对应 FVG 的 0.618 位画成一条虚线 + 缺口高亮框
+    const drawings = [];
+    const ff = this.fvgFocus;
+    if (ff && isFinite(ff.level) && this.times.length) {
+      const col = ff.bull ? (cfg.colBull || '#089981') : (cfg.colBear || '#f23645');
+      const t1 = Math.floor(ff.start / 1000);
+      const t2 = this.times[n - 1];
+      if (isFinite(ff.top) && isFinite(ff.bot)) {
+        drawings.push({ type: 'fvgzone', t1, t2, top: ff.top, bot: ff.bot, color: col });
+      }
+      drawings.push({
+        type: 'fvg618', t1, t2, price: ff.level, color: col, width: 1.6,
+        label: `FVG 0.618 · ${ff.bull ? '做多' : '做空'} · ${Number(ff.level).toFixed(dec)}`,
+      });
+    }
+    let timeIndex = null;
+    if (drawings.length) {
+      timeIndex = new Map();
+      for (let i = 0; i < n; i++) timeIndex.set(this.times[i], i);
+    }
+
     if (this.fvgOverlay) {
       this.fvgOverlay.setState({
         boxes: res ? res.boxes : [],
         paths: res ? res.paths : [],
         labels: res ? res.labels : [],
-        drawings: [],
+        drawings,
         selectedId: null,
         lastIndex: n - 1,
         lastTime: this.times[n - 1],
         barInterval: 0,
-        timeIndex: null,
+        timeIndex,
         decimals: dec,
         ui: C.ui,
       });
     }
+  }
+
+  /** 高亮某个 FVG 的 0.618 位（从警报列表点进来时调用） */
+  setFvgFocus(f) {
+    this.fvgFocus = f || null;
+    if (this.mounted && !this.intraday) this.recalcFvg();
   }
 
   /** 实时推送每根 K 线都会来一次：节流到 300ms，别 8 个格子一起重算 */

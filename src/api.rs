@@ -32,6 +32,7 @@ pub fn router() -> Router {
         .route("/api/intraday", get(api_intraday))
         .route("/api/fundinghist", get(api_fundinghist))
         .route("/api/status", get(api_status))
+        .route("/api/fvgscan", get(api_fvgscan).post(api_fvgscan_set))
         .route("/api/sub", post(api_sub))
         .route("/api/log", post(api_log))
         .fallback(static_handler)
@@ -521,7 +522,18 @@ async fn api_status() -> Json<Value> {
         "futdepth": *a.fut_depth_state.lock().await,
         "depth": a.hub.depth_symbol.read().unwrap().clone().unwrap_or_default(),
         "trades": a.hub.trade_symbol.read().unwrap().clone().unwrap_or_default(),
+        "fvg": crate::fvgscan::summary(),
     }))
+}
+
+async fn api_fvgscan() -> Json<Value> {
+    Json(crate::fvgscan::state_json())
+}
+
+async fn api_fvgscan_set(Json(body): Json<Value>) -> Json<Value> {
+    let on = body.get("on").and_then(|x| x.as_bool());
+    let iv = body.get("interval").or_else(|| body.get("iv")).and_then(|x| x.as_str()).map(|s| s.to_string());
+    Json(crate::fvgscan::set_config(on, iv))
 }
 
 async fn api_sub(Json(body): Json<Value>) -> Json<Value> {

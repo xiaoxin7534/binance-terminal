@@ -1,6 +1,7 @@
 //! 应用状态 + 后台任务（推送 / 资金费率 / 启动预热 / 外汇轮询 / 归类 / 上架时间）
 
 use crate::config::{self, log, now_ms, now_secs, split_symbol, QUOTE_ASSETS};
+use crate::fvgscan::FvgState;
 use crate::http::Http;
 use crate::hub::{Hub, Ticker};
 use crate::klines::Klines;
@@ -33,6 +34,7 @@ pub struct App {
     pub fut_state: AsyncMutex<String>,
     pub fut_depth_state: AsyncMutex<String>,
     pub fx_symbols: Mutex<Vec<String>>,
+    pub fvg: Mutex<FvgState>,
 }
 
 static APP: OnceLock<Arc<App>> = OnceLock::new();
@@ -56,6 +58,7 @@ pub fn init_app() -> Arc<App> {
         fut_state: AsyncMutex::new("init".to_string()),
         fut_depth_state: AsyncMutex::new("init".to_string()),
         fx_symbols: Mutex::new(Vec::new()),
+        fvg: Mutex::new(FvgState::load()),
     });
     let _ = APP.set(a.clone());
     a
@@ -538,6 +541,7 @@ pub fn spawn_all(a: &Arc<App>) {
     tokio::spawn(sector_sweep_worker());
     tokio::spawn(seen_saver());
     tokio::spawn(listing_worker());
+    tokio::spawn(crate::fvgscan::scanner_worker());
     tokio::spawn(a.klines.clone().prefetch_worker(a.http.clone()));
     tokio::spawn(a.klines.clone().startup_prefetch(a.http.clone()));
     tokio::spawn(a.klines.clone().saver_loop());

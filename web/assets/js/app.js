@@ -16,6 +16,7 @@ import { WatchView } from './views/watch.js';
 import { BigChart } from './views/bigchart.js';
 import { Scanner } from './views/scanner.js';
 import { Alerts } from './core/alerts.js';
+import { FvgAlerts } from './views/fvgalert.js';
 import { initFvgPanel } from './views/pine.js';
 
 const $ = (s) => document.querySelector(s);
@@ -55,6 +56,7 @@ let watch = null;
 let big = null;
 let scanner = null;
 let alerts = null;
+let fvgAlerts = null;
 let stream = null;
 
 /* ------------------------------------------------------------------ 主题 */
@@ -518,6 +520,23 @@ function openBig(sym, iv) {
   syncSubs();
 }
 
+/** 从 FVG 警报列表点进来：切到警报的周期打开大图，并把对应缺口的 0.618 位画出来 */
+function openFvgAlert(hit) {
+  if (!hit) return;
+  if (hit.iv) {
+    state.bcInterval = hit.iv;
+    save();
+  }
+  openBig(hit.s, hit.iv);
+  if (big && big.cell) {
+    big.cell.setFvgFocus({
+      start: hit.start, end: hit.end,
+      bull: hit.dir === 'bull',
+      level: hit.level, top: hit.top, bot: hit.bot,
+    });
+  }
+}
+
 /* ------------------------------------------------------------------ 选中一个标的 */
 function showInGridDetail(sym) {
   if (!sym || !state.detailOpen || !gridDetail) return;
@@ -699,6 +718,14 @@ function bindToolbar() {
     if (alerts.isOpen()) alerts.close();
     else alerts.open();
   });
+
+  const fvgAlertBtn = $('#btn-fvgalert');
+  if (fvgAlertBtn) {
+    fvgAlertBtn.addEventListener('click', () => {
+      if (fvgAlerts.isOpen()) fvgAlerts.close();
+      else fvgAlerts.open();
+    });
+  }
 
   $('#list-detail-btn').addEventListener('click', () => setListDetail(!state.listDetailOpen));
 
@@ -882,6 +909,17 @@ async function boot() {
     toast: (m) => toast(m),
     onPick: (sym) => openBig(sym, state.interval),
   });
+  const fvgBadge = $('#fvg-badge');
+  fvgAlerts = new FvgAlerts($('#fvgalert'), {
+    save,
+    toast: (m, a) => toast(m, a),
+    onPick: (hit) => openFvgAlert(hit),
+    onBadge: (n) => {
+      if (!fvgBadge) return;
+      fvgBadge.textContent = n > 99 ? '99+' : String(n);
+      fvgBadge.classList.toggle('hidden', !n);
+    },
+  });
   scanner = new Scanner($('#scanner'), {
     onPick: (sym) => openBig(sym, state.interval),
   });
@@ -945,12 +983,15 @@ async function boot() {
     onOpen: () => {
       setConn(true);
       syncSubs();          // 服务端重启后重新登记订阅
+      if (fvgAlerts) fvgAlerts.refresh();
     },
     onError: () => setConn(false),
     onMessage: (msg) => {
       switch (msg.t) {
         case 'tk': applyTicks(msg.d); break;
         case 'fund': applyFunding(msg.d); if (alerts) alerts.check(); break;
+        case 'fvg': if (fvgAlerts) fvgAlerts.applyState(msg.d, msg.d && msg.d.fresh); break;
+        case 'fvgp': if (fvgAlerts) fvgAlerts.applyProgress(msg.d); break;
         case 'k': grid.onKline(msg); if (big) big.onKline(msg); break;
         case 'd': detail.onDepth(msg); gridDetail.onDepth(msg); if (big) big.onDepth(msg); break;
         case 'r': detail.onTrade(msg); gridDetail.onTrade(msg); if (big) big.onTrade(msg); break;
@@ -1012,7 +1053,8 @@ async function boot() {
   });
 
   window.__term = {
-    grid, list, detail, gridDetail, big, scanner, alerts, state, market, syncSubs,
+    grid, list, detail, gridDetail, big, scanner, alerts, fvgAlerts, state, market, syncSubs,
+    openFvgAlert,              // 调试/回归用：直接打开某条 FVG 警报
     notifyNewListing,          // 调试/回归用：手动触发一次「新品种上线」
   };
 
@@ -1037,6 +1079,7 @@ document.addEventListener('keydown', (e) => {
   if (e.key === '?' ) { e.preventDefault(); toggleHelp(); return; }
   if (e.key === 'Escape' && scanner && scanner.isOpen()) { scanner.close(); return; }
   if (e.key === 'Escape' && alerts && alerts.isOpen()) { alerts.close(); return; }
+  if (e.key === 'Escape' && fvgAlerts && fvgAlerts.isOpen()) { fvgAlerts.close(); return; }
   if (e.key === 'Escape' && !$('#help').classList.contains('hidden')) { toggleHelp(false); return; }
   // 大图模式下先交给它自己处理，其余全局快捷键一律让路
   if (big && big.isOpen()) {

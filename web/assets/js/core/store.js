@@ -60,6 +60,8 @@ const DEFAULTS = {
   search: '',
   sort: { key: 'qv', dir: -1 },
   alert: { on: false, thr: 0.05, sys: false },   // 资金费率告警：绝对值 ≥ thr% 时提醒，sys=系统通知
+  // FVG 0.618 二次回踩警报：全品种后台扫描，on=开启，iv=扫描周期，sys=系统通知，sound=提示音
+  fvgAlert: { on: true, iv: '15m', sys: false, sound: true },
 };
 
 /** 老版本只有 favs 数组，升级时包成第一个分组 */
@@ -122,7 +124,7 @@ function load() {
       indParams: { ...DEFAULTS.indParams, ...(saved.indParams || {}) },
       sort: { ...DEFAULTS.sort, ...(saved.sort || {}) },
       alert: { ...DEFAULTS.alert, ...(saved.alert || {}) },
-      alert: { ...DEFAULTS.alert, ...(saved.alert || {}) },
+      fvgAlert: { ...DEFAULTS.fvgAlert, ...(saved.fvgAlert || {}) },
       cells: Array.isArray(saved.cells) && saved.cells.length ? saved.cells : [...DEFAULTS.cells],
       favGroups: normalizeGroups(saved),
     };

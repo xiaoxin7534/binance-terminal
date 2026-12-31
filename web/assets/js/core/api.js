@@ -32,6 +32,14 @@ export const api = {
   fundingHist: (symbol) =>
     json(`/api/fundinghist?symbol=${encodeURIComponent(symbol)}`),
   status: () => json('/api/status'),
+  fvgScan: () => json('/api/fvgscan'),
+  setFvgScan(cfg) {
+    return fetch('/api/fvgscan', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(cfg || {}),
+    }).then((r) => r.json()).catch(() => null);
+  },
   sub(payload) {
     return fetch('/api/sub', {
       method: 'POST',

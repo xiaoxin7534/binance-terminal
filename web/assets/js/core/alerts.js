@@ -9,6 +9,7 @@
 
 import { state, market } from './store.js';
 import { fmtFunding, dirClass } from './fmt.js';
+import { beep } from './beep.js';
 
 const MAX_HITS = 200;
 
@@ -181,31 +182,7 @@ export class Alerts {
   }
 
   /** 短促的两声蜂鸣，不用音频文件 */
-  beep() {
-    try {
-      const AC = window.AudioContext || window.webkitAudioContext;
-      if (!AC) return;
-      if (!this.actx) this.actx = new AC();
-      const ctx = this.actx;
-      if (ctx.state === 'suspended') ctx.resume();
-      const play = (freq, delay) => {
-        const o = ctx.createOscillator();
-        const g = ctx.createGain();
-        o.connect(g);
-        g.connect(ctx.destination);
-        o.type = 'sine';
-        o.frequency.value = freq;
-        const t0 = ctx.currentTime + delay;
-        g.gain.setValueAtTime(0.0001, t0);
-        g.gain.exponentialRampToValueAtTime(0.09, t0 + 0.012);
-        g.gain.exponentialRampToValueAtTime(0.0001, t0 + 0.16);
-        o.start(t0);
-        o.stop(t0 + 0.18);
-      };
-      play(880, 0);
-      play(1174, 0.19);
-    } catch (e) { /* 浏览器不给放声音就算了 */ }
-  }
+  beep() { beep(); }
 
   render() {
     if (!this.listEl) return;

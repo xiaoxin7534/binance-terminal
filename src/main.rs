@@ -4,6 +4,7 @@ mod api;
 mod app;
 mod config;
 mod desktop;
+mod fvgscan;
 mod http;
 mod hub;
 mod klines;

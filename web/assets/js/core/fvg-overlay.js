@@ -147,6 +147,28 @@ class OverlayView {
       const col = d.color || '#58a6ff';
       const lw = d.width || 1.5;
 
+      // 警报高亮用的两种图元：直接按时间戳换算坐标，不需要 points
+      if (d.type === 'fvg618') {
+        const x1 = timeToX(d.t1), x2 = timeToX(d.t2);
+        const y = yOf(d.price);
+        if (x1 == null || x2 == null || y == null) continue;
+        ops.push({ t: 'seg', a: { x: x1, y: y }, b: { x: x2, y: y }, color: col, width: lw, dash: dashOf(d.style || 'dashed') });
+        ops.push({ t: 'tag', x: x1 + 4, y: y, text: d.label || fmt(d.price, dec), color: col, align: 'left' });
+        continue;
+      }
+      if (d.type === 'fvgzone') {
+        const x1 = timeToX(d.t1), x2 = timeToX(d.t2);
+        const y1 = yOf(d.top), y2 = yOf(d.bot);
+        if (x1 == null || x2 == null || y1 == null || y2 == null) continue;
+        ops.push({
+          t: 'rect', x: Math.min(x1, x2), y: Math.min(y1, y2),
+          w: Math.abs(x2 - x1), h: Math.abs(y2 - y1),
+          color: col, width: 1, fill: rgba(col, 0.12), dash: dashOf('dashed'),
+        });
+        continue;
+      }
+      if (!d.points || !d.points.length) continue;
+
       const pts = [];
       let ok = true;
       for (let j = 0; j < d.points.length; j++) {

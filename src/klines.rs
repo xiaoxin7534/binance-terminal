@@ -88,6 +88,7 @@ pub struct Klines {
     prefetch_q: Mutex<VecDeque<(bool, String, String)>>,
     seen_symbols: Mutex<HashSet<String>>,
     notify: Notify,
+    scan_gate: AsyncMutex<f64>,
 }
 
 fn read_disk(key: &str) -> Option<KEntry> {
@@ -225,6 +226,7 @@ impl Klines {
             prefetch_q: Mutex::new(VecDeque::new()),
             seen_symbols: Mutex::new(HashSet::new()),
             notify: Notify::new(),
+            scan_gate: AsyncMutex::new(0.0),
         }
     }
 
@@ -287,7 +289,24 @@ impl Klines {
         bg: bool,
     ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<Vec<Bar>, String>> + Send + 'a>> {
         Box::pin(async move {
-            self.get_inner(http, perp, sym, iv, limit, prefetch, bg).await
+            self.get_inner(http, perp, sym, iv, limit, prefetch, bg, KLINE_FETCH, false, None).await
+        })
+    }
+
+    /// 全市场扫描专用：首次只拉 limit 根（省权重），真正需要访问币安时按全局节拍排队
+    pub fn get_scan<'a>(
+        self: &'a Arc<Self>,
+        http: &'a Arc<Http>,
+        perp: bool,
+        sym: &'a str,
+        iv: &'a str,
+        limit: usize,
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<Vec<Bar>, String>> + Send + 'a>> {
+        Box::pin(async move {
+            // 扫描缓存按周期刷新：每根 K 线收线后补一次真实 OHLC，其余时间靠实时价修补当前 K 线
+            let step_sec = iv_ms(iv) / 1000.0;
+            let ttl = (step_sec * 0.9).max(60.0);
+            self.get_inner(http, perp, sym, iv, limit, true, false, limit.max(1), true, Some(ttl)).await
         })
     }
 
@@ -300,11 +319,14 @@ impl Klines {
         limit: usize,
         prefetch: bool,
         bg: bool,
+        full_fetch: usize,
+        paced: bool,
+        ttl_override: Option<f64>,
     ) -> Result<Vec<Bar>, String> {
         let key = key_of(perp, sym, iv);
         let step = iv_ms(iv);
         let now = now_secs();
-        let ttl = KLINE_TTL.max((step / 2000.0).min(300.0));
+        let ttl = ttl_override.unwrap_or_else(|| KLINE_TTL.max((step / 2000.0).min(300.0)));
 
         let mut ent = self.map.lock().unwrap().get(&key).cloned();
         if let Some(e) = &ent {
@@ -363,8 +385,19 @@ impl Klines {
             }
         }
 
+        if paced {
+            // 全市场扫描的全局节拍：约 9 次/秒，给用户自己的图表请求留足余量
+            let mut g = self.scan_gate.lock().await;
+            let now2 = now_secs();
+            let wait = (*g - now2).max(0.0);
+            if wait > 0.0 {
+                tokio::time::sleep(std::time::Duration::from_secs_f64(wait)).await;
+            }
+            *g = now_secs() + 0.10;
+            drop(g);
+        }
         let fetched = match start {
-            None => fetch_klines(http, perp, sym, iv, limit.max(KLINE_FETCH), None, None).await,
+            None => fetch_klines(http, perp, sym, iv, limit.max(full_fetch), None, None).await,
             Some(st) => {
                 let need = ((now * 1000.0 - st as f64) / step) as usize + 3;
                 let lim = need.clamp(2, 500);
