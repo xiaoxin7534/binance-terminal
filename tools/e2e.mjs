@@ -2682,11 +2682,19 @@ test('FVG 0.618 二次回踩警报：全市场扫描出活跃命中（做多/做
     return d;
   `);
   assert(api && api.on, 'FVG 扫描没有开启');
-  assert(Array.isArray(api.ivs) && api.ivs.includes('1d'), '扫描周期里没有日线 1d：' + (api.ivs || []).join(','));
+  assertEq((api.ivs || []).join(','), '1h,4h,1d', '扫描周期应只有 1h/4h/1d');
   assert(Array.isArray(api.hits) && api.hits.length > 0, '扫描完成但没有活跃命中');
   const dirs = new Set();
+  const seenHit = new Set();
   for (const h of api.hits) {
     assert(h.b && h.s && h.iv, '命中缺少品种/周期：' + JSON.stringify(h).slice(0, 80));
+    assertEq(h.mkt, 'perp', '警报里混进了非永续品种：' + h.s);
+    assert(h.s.endsWith('@f'), '永续合约 key 应带 @f：' + h.s);
+    assert(['1h', '4h', '1d'].includes(h.iv), '出现了不该扫的小周期：' + h.iv);
+    assert(!seenHit.has(h.b + '|' + h.dir), '同一品种同方向出现了多个缺口：' + h.b + ' ' + h.dir);
+    seenHit.add(h.b + '|' + h.dir);
+    const gp = (h.top - h.bot) / h.level * 100;
+    assert(h.gap_pct > 0 && Math.abs(h.gap_pct - gp) < 1e-6, '缺口百分比字段不对：' + h.gap_pct + ' vs ' + gp);
     assert(h.dir === 'bull' || h.dir === 'bear', '方向不是 bull/bear：' + h.dir);
     assert(h.touches >= 2, '命中回踩次数 < 2：' + h.touches);
     assert(h.bars_since >= 0 && h.bars_since <= 3, '最近回踩不在最近 3 根内：' + h.bars_since);
@@ -2717,67 +2725,97 @@ test('FVG 0.618 二次回踩警报：全市场扫描出活跃命中（做多/做
       firstKey: rows[0] ? rows[0].dataset.key : null,
       firstText: rows[0] ? rows[0].textContent.replace(/\\s+/g, ' ').trim() : '',
       ivBtns: [...document.querySelectorAll('#fa-iv button')].map(b => b.dataset.iv),
+      listText: document.querySelector('#fa-list').textContent || '',
     };
   `);
   assert(!ui.none, '顶栏没有 FVG 警报按钮');
   assert(ui.open, 'FVG 警报面板没打开');
-  assert(ui.ivBtns.includes('1d'), '面板周期按钮里没有 1d：' + ui.ivBtns.join(','));
+  assertEq(ui.ivBtns.join(','), '1h,4h,1d', '面板周期按钮应只有 1h/4h/1d');
+  assert(!/现货/.test(ui.listText), '警报列表里出现了现货行：' + ui.listText.slice(0, 80));
   assert(ui.rows > 0 && ui.rows === Math.min(ui.hits, 200), '列表行数和命中数对不上：' + ui.rows + ' / ' + ui.hits);
   assert(/个活跃/.test(ui.count), '面板计数文案不对：' + ui.count);
   assert(!ui.badgeHidden && ui.badge !== '', '顶栏角标没显示命中数');
   assert(/做多|做空/.test(ui.firstText) && /第 \d+ 次/.test(ui.firstText), '列表行内容不完整：' + ui.firstText);
   assert(ui.firstKey, '列表行缺少 data-key');
 
-  // 排序：默认按成交额从大到小；切到「最近回踩」按回踩时间排；选择写进状态
+  // 排序：四种排序都支持再点一次切换升序/降序
   const sort = await s.ev(`
     const fa = window.__term.fvgAlerts;
+    const st = window.__term.state.fvgAlert;
     const keyOf = h => h.s + '|' + h.iv + '|' + h.dir + '|' + h.start;
     const map = new Map(fa.hits.map(h => [keyOf(h), h]));
     const read = () => [...document.querySelectorAll('#fa-list .fa-row')].map(r => map.get(r.dataset.key)).filter(Boolean);
-    const qvBtn = document.querySelector('#fa-sort button[data-sort="qv"]');
-    const rcBtn = document.querySelector('#fa-sort button[data-sort="recent"]');
-    const dsBtn = document.querySelector('#fa-sort button[data-sort="dist"]');
-    if (!qvBtn || !rcBtn || !dsBtn) return { none: true };
-    if (!qvBtn.classList.contains('on')) qvBtn.click();
-    await new Promise(r => setTimeout(r, 250));
-    const a = read();
-    const qvDesc = a.every((h, i) => i === 0 || (a[i - 1].qv || 0) >= (h.qv || 0));
-    const saved1 = window.__term.state.fvgAlert.sort;
-    rcBtn.click();
-    await new Promise(r => setTimeout(r, 450));
-    const b = read();
-    const recentAsc = b.every((h, i) => i === 0 || b[i - 1].bars_since <= h.bars_since);
-    const saved2 = window.__term.state.fvgAlert.sort;
+    const btn = k => document.querySelector('#fa-sort button[data-sort="' + k + '"]');
+    const qvBtn = btn('qv'), rcBtn = btn('recent'), dsBtn = btn('dist'), gapBtn = btn('gap');
+    if (!qvBtn || !rcBtn || !dsBtn || !gapBtn) return { none: true };
+    const sleep = (ms) => new Promise(r => setTimeout(r, ms));
+    // 归一化到成交额降序
+    st.sort = 'qv'; st.dir = -1; fa.syncUI(); fa.render(); await sleep(150);
+    const qv = read();
+    const qvDesc = qv.every((h, i) => i === 0 || (qv[i - 1].qv || 0) >= (h.qv || 0));
+    const qvLabelD = qvBtn.textContent;
+    qvBtn.click(); await sleep(150);
+    const qvA = read();
+    const qvAsc = qvA.every((h, i) => i === 0 || (qvA[i - 1].qv || 0) <= (h.qv || 0));
+    const qvLabelU = qvBtn.textContent;
+    const dirAfterQv = st.dir;
+    // 最近回踩：默认新→旧，再点旧→新
+    rcBtn.click(); await sleep(180);
+    const rc1 = read();
+    const recentDesc = rc1.every((h, i) => i === 0 || (rc1[i - 1].last_touch || 0) >= (h.last_touch || 0));
+    const rcLabelD = rcBtn.textContent;
+    rcBtn.click(); await sleep(180);
+    const rc2 = read();
+    const recentAsc = rc2.every((h, i) => i === 0 || (rc2[i - 1].last_touch || 0) <= (h.last_touch || 0));
+    const rcLabelU = rcBtn.textContent;
+    // 距0.618：默认近→远，再点远→近
+    const distOf = h => Math.abs((h.price - h.level) / h.level);
+    dsBtn.click(); await sleep(180);
+    const ds1 = read();
+    const distAsc = ds1.every((h, i) => i === 0 || distOf(ds1[i - 1]) <= distOf(h) + 1e-12);
+    const dsLabelU = dsBtn.textContent;
+    dsBtn.click(); await sleep(180);
+    const ds2 = read();
+    const distDesc = ds2.every((h, i) => i === 0 || distOf(ds2[i - 1]) >= distOf(h) - 1e-12);
+    const dsLabelD = dsBtn.textContent;
+    // 缺口：默认大→小，再点小→大
+    const gapOf = h => (h.gap_pct != null ? h.gap_pct : (h.top - h.bot) / h.level * 100);
+    gapBtn.click(); await sleep(180);
+    const gp1 = read();
+    const gapDesc = gp1.every((h, i) => i === 0 || gapOf(gp1[i - 1]) >= gapOf(h) - 1e-12);
+    const gpLabelD = gapBtn.textContent;
+    const savedSort = st.sort;
+    gapBtn.click(); await sleep(450);
+    const gp2 = read();
+    const gapAsc = gp2.every((h, i) => i === 0 || gapOf(gp2[i - 1]) <= gapOf(h) + 1e-12);
+    const gpLabelU = gapBtn.textContent;
     const stored = JSON.parse(localStorage.getItem('binance-terminal.v1') || '{}').fvgAlert || {};
-    const label2 = rcBtn.textContent;
-    // 距 0.618 远近：按 |现价-0.618|/0.618 的百分比由近到远
-    dsBtn.click();
-    await new Promise(r => setTimeout(r, 450));
-    const c = read();
-    const distOf = (h) => Math.abs((h.price - h.level) / h.level);
-    const distAsc = c.every((h, i) => i === 0 || distOf(c[i - 1]) <= distOf(h) + 1e-12);
-    const saved3 = window.__term.state.fvgAlert.sort;
-    const stored3 = (JSON.parse(localStorage.getItem('binance-terminal.v1') || '{}').fvgAlert || {}).sort;
-    const label3 = dsBtn.textContent;
     const heads = [...document.querySelectorAll('.fa-thead span')].map(x => x.textContent.trim());
-    const distCells = [...document.querySelectorAll('#fa-list .fa-row')].map(r => (r.children[4] || {}).textContent || '');
-    qvBtn.click();
-    await new Promise(r => setTimeout(r, 200));
-    return { none: false, qvDesc, recentAsc, saved1, saved2, storedSort: stored.sort, label2,
-             distAsc, saved3, stored3, label3, heads, distCells, n: a.length };
+    const gapCells = [...document.querySelectorAll('#fa-list .fa-row')].map(r => (r.children[2] || {}).textContent || '');
+    const distCells = [...document.querySelectorAll('#fa-list .fa-row')].map(r => (r.children[5] || {}).textContent || '');
+    // 还原成交额降序
+    st.sort = 'qv'; st.dir = -1; fa.syncUI(); fa.render(); await sleep(100);
+    return { none: false, qvDesc, qvAsc, qvLabelD, qvLabelU, dirAfterQv,
+      recentDesc, recentAsc, rcLabelD, rcLabelU,
+      distAsc, distDesc, dsLabelU, dsLabelD,
+      gapDesc, gapAsc, gpLabelD, gpLabelU, savedSort,
+      storedSort: stored.sort, storedDir: stored.dir, heads, gapCells, distCells, n: qv.length };
   `);
   assert(!sort.none, 'FVG 警报面板缺少排序按钮');
-  assert(sort.qvDesc, '默认没有按成交额从大到小排序');
-  assertEq(sort.saved1, 'qv', '默认排序状态不是成交额');
-  assertEq(sort.saved2, 'recent', '切到最近回踩后状态没更新');
-  assertEq(sort.storedSort, 'recent', '排序选择没写进 localStorage');
-  assert(sort.recentAsc, '切到「最近回踩」后没有按回踩时间排序');
-  assert(/↓/.test(sort.label2), '当前排序列没有箭头标识：' + sort.label2);
-  assertEq(sort.saved3, 'dist', '切到距 0.618 远近后状态没更新');
-  assertEq(sort.stored3, 'dist', '距 0.618 排序没写进 localStorage');
-  assert(sort.distAsc, '「距0.618」没有按现价到 0.618 位的距离由近到远排序');
-  assert(/↑/.test(sort.label3), '距 0.618 排序没有由近到远箭头：' + sort.label3);
-  assert(sort.heads.includes('距0.618'), '表头缺少「距0.618」列：' + sort.heads.join(','));
+  assert(sort.qvDesc && sort.qvAsc, '成交额排序没有覆盖降序/升序');
+  assert(/↓/.test(sort.qvLabelD) && /↑/.test(sort.qvLabelU), '成交额排序箭头没随方向变化：' + sort.qvLabelD + ' / ' + sort.qvLabelU);
+  assertEq(sort.dirAfterQv, 1, '再点当前排序列后方向没翻转');
+  assert(sort.recentDesc && sort.recentAsc, '最近回踩排序没有覆盖新→旧 / 旧→新');
+  assert(/↓/.test(sort.rcLabelD) && /↑/.test(sort.rcLabelU), '最近回踩箭头不对：' + sort.rcLabelD + ' / ' + sort.rcLabelU);
+  assert(sort.distAsc && sort.distDesc, '距0.618排序没有覆盖近→远 / 远→近');
+  assert(/↑/.test(sort.dsLabelU) && /↓/.test(sort.dsLabelD), '距0.618箭头不对：' + sort.dsLabelU + ' / ' + sort.dsLabelD);
+  assert(sort.gapDesc && sort.gapAsc, '缺口排序没有覆盖大→小 / 小→大');
+  assert(/↓/.test(sort.gpLabelD) && /↑/.test(sort.gpLabelU), '缺口排序箭头不对：' + sort.gpLabelD + ' / ' + sort.gpLabelU);
+  assertEq(sort.savedSort, 'gap', '切到缺口排序后状态没更新');
+  assertEq(sort.storedSort, 'gap', '缺口排序没写进 localStorage');
+  assertEq(sort.storedDir, 1, '升序方向没写进 localStorage');
+  assert(sort.heads.includes('缺口') && sort.heads.includes('距0.618'), '表头缺少缺口/距0.618列：' + sort.heads.join(','));
+  assert(sort.gapCells.length > 0 && sort.gapCells.every(t => /^\d+\.\d{2}%$/.test(t)), '缺口列格式不对：' + sort.gapCells.slice(0, 5).join(','));
   assert(sort.distCells.length > 0 && sort.distCells.every(t => /^[+-]?\d+\.\d{2}%$/.test(t)), '距离列格式不对：' + sort.distCells.slice(0, 5).join(','));
 
   // 点第一行：跳大图 + 自动切到警报周期 + 画出 0.618 位
