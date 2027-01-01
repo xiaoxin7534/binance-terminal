@@ -61,7 +61,7 @@ const DEFAULTS = {
   sort: { key: 'qv', dir: -1 },
   alert: { on: false, thr: 0.05, sys: false },   // 资金费率告警：绝对值 ≥ thr% 时提醒，sys=系统通知
   // FVG 0.618 二次回踩警报：全品种后台扫描，on=开启，iv=扫描周期，sys=系统通知，sound=提示音
-  fvgAlert: { on: true, iv: '15m', sys: false, sound: true, sort: 'qv' },
+  fvgAlert: { on: true, iv: '4h', sys: false, sound: true, sort: 'qv', dir: -1 },
 };
 
 /** 老版本只有 favs 数组，升级时包成第一个分组 */
@@ -128,6 +128,10 @@ function load() {
       cells: Array.isArray(saved.cells) && saved.cells.length ? saved.cells : [...DEFAULTS.cells],
       favGroups: normalizeGroups(saved),
     };
+    // 旧版本存了「距0.618」排序但没有方向：迁移为默认的由近到远（升序）
+    if (saved.fvgAlert && saved.fvgAlert.sort === 'dist' && (saved.fvgAlert.dir === undefined || saved.fvgAlert.dir === null)) {
+      out.fvgAlert.dir = 1;
+    }
     // 老版本只有「近 2 小时」，这档已经取消了，迁到分时
     if (out.sparkWin === '2h') out.sparkWin = 'time';
     return withActiveFavs(out);

@@ -3407,7 +3407,7 @@ html[data-theme="mac"] .bc-draw button.on {
   backdrop-filter: blur(2px);
 }
 .fa-box {
-  width: min(1040px, calc(100vw - 40px));
+  width: min(1160px, calc(100vw - 40px));
   height: min(700px, calc(100vh - 70px));
   display: flex;
   flex-direction: column;
@@ -3436,7 +3436,7 @@ html[data-theme="mac"] .bc-draw button.on {
 .fa-thead,
 .fa-row {
   display: grid;
-  grid-template-columns: 1.3fr .56fr .92fr .88fr .72fr .55fr .44fr .72fr .92fr;
+  grid-template-columns: 1.2fr .5fr .62fr .86fr .82fr .66fr .52fr .4fr .64fr .86fr;
   gap: 8px;
   align-items: center;
   padding: 0 14px;

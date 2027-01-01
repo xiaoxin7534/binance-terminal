@@ -1,7 +1,7 @@
 //! 全市场 FVG 0.618 二次回踩扫描
 //!
 //! 思路：复用 K 线缓存（内存 + 磁盘），用实时行情（hub.tickers）修补当前未收盘的那根，
-//! 在服务端对所有现货 + 永续品种按周期扫描：
+//! 在服务端对全部永续合约按周期扫描：
 //!   1. 按与前端 fvg-ind.js 完全一致的规则识别 FVG（看涨 / 看跌，Full Fill 失效）
 //!   2. 取镜像斐波那契 0.618 位：看涨 top - 0.618*(top-bot)，看跌 bot + 0.618*(top-bot)
 //!   3. 统计价格「回踩进入 0.618 容差带」的独立次数（必须离开带子到回踩一侧后才算下一次）
@@ -16,7 +16,7 @@ use serde::Serialize;
 use serde_json::{json, Value};
 use std::collections::{HashMap, HashSet};
 
-pub const SCAN_IVS: [&str; 5] = ["5m", "15m", "1h", "4h", "1d"];
+pub const SCAN_IVS: [&str; 3] = ["1h", "4h", "1d"];
 const LOOKBACK: usize = 500;
 const FIB: f64 = 0.618;
 const RECENT_BARS: usize = 3;
@@ -42,7 +42,7 @@ pub struct FvgConfig {
 
 impl Default for FvgConfig {
     fn default() -> Self {
-        FvgConfig { on: true, iv: "15m".to_string() }
+        FvgConfig { on: true, iv: "4h".to_string() }
     }
 }
 
@@ -219,6 +219,7 @@ pub struct Hit {
     pub price: f64,
     pub qv: f64,
     pub tol: f64,
+    pub gap_pct: f64,
     pub at: i64,
 }
 
@@ -296,8 +297,8 @@ fn check_fvg(f: &Fvg, bars: &[Bar], atr_last: f64, iv: &str, sym: &str, base: &s
     if !(h > 0.0) {
         return None;
     }
-    // 缺口高度至少 0.5 倍 ATR，过滤掉几乎贴着价格噪声的微小缺口
-    if atr_last > 0.0 && h < atr_last * 0.5 {
+    // 只保留足够大的缺口：高度至少 0.8 倍 ATR，过滤掉贴着价格噪声的微小缺口
+    if atr_last > 0.0 && h < atr_last * 0.8 {
         return None;
     }
     let level = if f.bull { f.top - FIB * h } else { f.bot + FIB * h };
@@ -373,6 +374,7 @@ fn check_fvg(f: &Fvg, bars: &[Bar], atr_last: f64, iv: &str, sym: &str, base: &s
         price: cl,
         qv,
         tol,
+        gap_pct: if level > 0.0 { h / level * 100.0 } else { 0.0 },
         at: now_ms(),
     })
 }
@@ -421,11 +423,27 @@ async fn scan_one(info: &SymInfo, iv: &str) -> Vec<Hit> {
 
     let atr = atr_last(&bars, ATR_LEN);
     let mkt = if info.perp { "perp" } else { "spot" };
-    let mut hits = Vec::new();
+    // 同一品种同一方向只保留「最大的那个 FVG 缺口」（按缺口高度比较），避免小缺口刷屏
+    let mut best_bull: Option<Hit> = None;
+    let mut best_bear: Option<Hit> = None;
     for f in detect_fvg(&bars) {
         if let Some(h) = check_fvg(&f, &bars, atr, iv, &info.sym, &info.base, mkt, qv) {
-            hits.push(h);
+            let slot = if h.dir == "bull" { &mut best_bull } else { &mut best_bear };
+            let replace = match slot {
+                Some(old) => (h.top - h.bot) > (old.top - old.bot),
+                None => true,
+            };
+            if replace {
+                *slot = Some(h);
+            }
         }
+    }
+    let mut hits = Vec::new();
+    if let Some(h) = best_bull {
+        hits.push(h);
+    }
+    if let Some(h) = best_bear {
+        hits.push(h);
     }
     hits
 }
@@ -435,11 +453,11 @@ fn collect_symbols() -> Vec<SymInfo> {
     let mut out: Vec<SymInfo> = Vec::new();
     let mut seen: HashSet<String> = HashSet::new();
     for (key, v) in t.iter() {
-        let perp = key.ends_with("@f");
-        if key.contains('@') && !perp {
+        // 只扫永续合约（hub 里永续的 key 带 @f 后缀），现货不进警报
+        if !key.ends_with("@f") {
             continue;
         }
-        let sym = if perp { key[..key.len() - 2].to_string() } else { key.clone() };
+        let sym = key[..key.len() - 2].to_string();
         if sym.is_empty() || sym.contains('@') {
             continue;
         }
@@ -453,11 +471,11 @@ fn collect_symbols() -> Vec<SymInfo> {
         if STABLE_COIN_BASES.contains(&base.as_str()) {
             continue;
         }
-        let k = format!("{}|{}", if perp { "f" } else { "s" }, sym);
+        let k = format!("f|{}", sym);
         if !seen.insert(k) {
             continue;
         }
-        out.push(SymInfo { perp, sym, base, qv: v.qv });
+        out.push(SymInfo { perp: true, sym, base, qv: v.qv });
     }
     out.sort_by(|a, b| b.qv.partial_cmp(&a.qv).unwrap_or(std::cmp::Ordering::Equal));
     out
@@ -465,7 +483,7 @@ fn collect_symbols() -> Vec<SymInfo> {
 
 fn merge_hits(per_sym: &HashMap<String, Vec<Hit>>) -> Vec<Hit> {
     let mut all: Vec<Hit> = per_sym.values().flatten().cloned().collect();
-    // 同一 base 同一方向只保留成交额最大的那个（现货 / 永续 / USDC 对不重复提醒）
+    // 同一 base 同一方向只保留成交额最大的那个（USDT / USDC 永续对不重复提醒）
     all.sort_by(|a, b| b.qv.partial_cmp(&a.qv).unwrap_or(std::cmp::Ordering::Equal));
     let mut uniq: HashSet<(String, &'static str)> = HashSet::new();
     all.retain(|h| uniq.insert((h.b.clone(), h.dir)));

@@ -1,6 +1,6 @@
 /* FVG 0.618 二次回踩警报
  *
- * 扫描在 Rust 服务端跑（全市场现货 + 永续，服务端复用 K 线缓存 + 实时价修补当前 K 线），
+ * 扫描在 Rust 服务端跑（全部永续合约，服务端复用 K 线缓存 + 实时价修补当前 K 线），
  * 这里只负责：把用户配置（开关 / 周期 / 系统通知 / 提示音）同步给服务端，
  * 展示当前活跃命中列表，并在 SSE 推来「新触发」时弹提示 + 蜂鸣 + 系统通知。
  *
@@ -14,7 +14,7 @@ import { api } from '../core/api.js';
 import { beep } from '../core/beep.js';
 import { fmtPrice, fmtCompact } from '../core/fmt.js';
 
-const IV_OPTS = ['5m', '15m', '1h', '4h', '1d'];
+const IV_OPTS = ['1h', '4h', '1d'];
 const MAX_ROWS = 200;
 
 const dirLabel = (d) => (d === 'bull' ? '做多' : '做空');
@@ -40,12 +40,13 @@ export class FvgAlerts {
     this.freshKeys = new Set();
     this.loaded = false;
 
-    if (!state.fvgAlert) state.fvgAlert = { on: true, iv: '15m', sys: false, sound: true, sort: 'qv' };
+    if (!state.fvgAlert) state.fvgAlert = { on: true, iv: '4h', sys: false, sound: true, sort: 'qv', dir: -1 };
     const cfg = state.fvgAlert;
-    if (!IV_OPTS.includes(cfg.iv)) cfg.iv = '15m';
+    if (!IV_OPTS.includes(cfg.iv)) cfg.iv = '4h';
     if (typeof cfg.on !== 'boolean') cfg.on = true;
     if (typeof cfg.sound !== 'boolean') cfg.sound = true;
-    if (!['qv', 'recent', 'dist'].includes(cfg.sort)) cfg.sort = 'qv';
+    if (!['qv', 'recent', 'dist', 'gap'].includes(cfg.sort)) cfg.sort = 'qv';
+    if (cfg.dir !== 1 && cfg.dir !== -1) cfg.dir = cfg.sort === 'dist' ? 1 : -1;
 
     this.listEl = root.querySelector('#fa-list');
     this.onEl = root.querySelector('#fa-on');
@@ -102,9 +103,15 @@ export class FvgAlerts {
       this.sortBar.addEventListener('click', (e) => {
         const b = e.target.closest('button[data-sort]');
         if (!b) return;
-        const v = ['qv', 'recent', 'dist'].includes(b.dataset.sort) ? b.dataset.sort : 'qv';
-        if (cfg.sort === v) return;
-        cfg.sort = v;
+        const v = ['qv', 'recent', 'dist', 'gap'].includes(b.dataset.sort) ? b.dataset.sort : 'qv';
+        if (cfg.sort === v) {
+          // 再点一次当前排序列：升降序互换
+          cfg.dir = cfg.dir === -1 ? 1 : -1;
+        } else {
+          cfg.sort = v;
+          // 默认方向：成交额从大到小（↓）、最近回踩从新到旧（↓）、距 0.618 由近到远（↑）、缺口从大到小（↓）
+          cfg.dir = v === 'dist' ? 1 : -1;
+        }
         if (save) save();
         this.syncUI();
         this.render();
@@ -253,12 +260,13 @@ export class FvgAlerts {
       });
     }
     if (this.sortBar) {
-      const names = { qv: '成交额', recent: '最近回踩', dist: '距0.618' };
+      const names = { qv: '成交额', recent: '最近回踩', dist: '距0.618', gap: '缺口' };
       this.sortBar.querySelectorAll('button[data-sort]').forEach((b) => {
         const on = b.dataset.sort === cfg.sort;
         b.classList.toggle('on', on);
-        // 成交额 / 最近回踩是越新越大在前（↓）；距 0.618 是越近越前（↑）
-        b.textContent = (names[b.dataset.sort] || b.dataset.sort) + (on ? (b.dataset.sort === 'dist' ? ' ↑' : ' ↓') : '');
+        // 当前排序列带方向箭头：↓ 降序（大到小 / 新到旧 / 远到近），↑ 升序（小到大 / 旧到新 / 近到远）
+        b.textContent = (names[b.dataset.sort] || b.dataset.sort) + (on ? (cfg.dir === 1 ? ' ↑' : ' ↓') : '');
+        b.title = on ? '再点一次切换升序 / 降序' : '';
       });
     }
   }
@@ -335,36 +343,32 @@ export class FvgAlerts {
     if (!this.listEl) return;
     const cfg = state.fvgAlert;
     if (!cfg.on) {
-      this.listEl.innerHTML = '<div class="al-empty">FVG 0.618 二次回踩警报已关闭<br><span style="opacity:.7">打开开关后会在后台扫描全部现货 + 永续品种</span></div>';
+      this.listEl.innerHTML = '<div class="al-empty">FVG 0.618 二次回踩警报已关闭<br><span style="opacity:.7">打开开关后会在后台扫描全部永续合约</span></div>';
       return;
     }
     if (!this.hits.length) {
       if (this.scanning) {
         const prog = this.total ? `${this.done} / ${this.total}` : '准备中';
-        this.listEl.innerHTML = `<div class="al-empty">正在扫描全市场（现货 + 永续）…<br><span style="opacity:.7">${prog} · ${cfg.iv}</span></div>`;
+        this.listEl.innerHTML = `<div class="al-empty">正在扫描全部永续合约…<br><span style="opacity:.7">${prog} · ${cfg.iv}</span></div>`;
       } else {
         this.listEl.innerHTML = `<div class="al-empty">暂未发现两次回踩 0.618 的 FVG<br><span style="opacity:.7">新出现二次回踩时会自动提醒；当前周期 ${cfg.iv}</span></div>`;
       }
       return;
     }
 
-    const mode = cfg.sort === 'recent' ? 'recent' : cfg.sort === 'dist' ? 'dist' : 'qv';
+    const mode = ['recent', 'dist', 'gap'].includes(cfg.sort) ? cfg.sort : 'qv';
+    const dir = cfg.dir === 1 ? 1 : -1;
     const distOf = (h) => (h.level ? Math.abs((h.price - h.level) / h.level) : Infinity);
+    const gapOf = (h) => (h.gap_pct != null ? h.gap_pct : (h.level ? ((h.top - h.bot) / h.level) * 100 : 0));
+    // 主排序值：成交额 / 最近回踩时间 / 距 0.618 的百分比距离 / 缺口大小%；dir=-1 降序，dir=1 升序
+    const valOf = (h) => (mode === 'recent' ? (h.last_touch || 0) : mode === 'dist' ? distOf(h) : mode === 'gap' ? gapOf(h) : (h.qv || 0));
     const rows = this.hits.slice().sort((a, b) => {
-      if (mode === 'recent') {
-        if (a.bars_since !== b.bars_since) return a.bars_since - b.bars_since;
-        return (b.qv || 0) - (a.qv || 0);
-      }
-      if (mode === 'dist') {
-        // 按现价距 0.618 位的百分比由近到远；一样近再看成交额
-        const dd = distOf(a) - distOf(b);
-        if (dd !== 0) return dd;
-        return (b.qv || 0) - (a.qv || 0);
-      }
-      // 默认按 24h 成交额（流动性）从大到小；成交额相同再看谁刚回踩
+      const d = valOf(a) - valOf(b);
+      if (d !== 0) return d * dir;
+      // 主排序值相同：成交额大的在前，再按最近回踩
       const dq = (b.qv || 0) - (a.qv || 0);
       if (dq !== 0) return dq;
-      return a.bars_since - b.bars_since;
+      return (b.last_touch || 0) - (a.last_touch || 0);
     }).slice(0, MAX_ROWS);
 
     this.listEl.innerHTML = rows.map((h) => {
@@ -373,9 +377,11 @@ export class FvgAlerts {
       const fresh = this.freshKeys.has(hitKey(h)) ? ' fresh' : '';
       const distPct = h.level ? ((h.price - h.level) / h.level) * 100 : 0;
       const distTxt = (distPct > 0 ? '+' : '') + distPct.toFixed(2) + '%';
+      const gapTxt = (h.gap_pct != null ? h.gap_pct : (h.level ? ((h.top - h.bot) / h.level) * 100 : 0)).toFixed(2) + '%';
       return `<div class="fa-row${fresh}" data-key="${hitKey(h)}">
         <span class="fa-sym">${h.b}<i>${h.mkt === 'perp' ? '永续' : '现货'}</i></span>
         <span class="fa-dir ${cls}">${dirLabel(h.dir)}</span>
+        <span class="fa-num">${gapTxt}</span>
         <span class="fa-num">${fmtPrice(h.level, dp)}</span>
         <span class="fa-num">${fmtPrice(h.price, dp)}</span>
         <span class="fa-num ${distPct > 0 ? 'up' : distPct < 0 ? 'down' : 'flat'}">${distTxt}</span>

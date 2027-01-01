@@ -375,16 +375,15 @@
         <span>开启</span>
       </label>
       <div class="seg" id="fa-iv">
-        <button data-iv="5m">5m</button>
-        <button data-iv="15m" class="on">15m</button>
         <button data-iv="1h">1h</button>
-        <button data-iv="4h">4h</button>
+        <button data-iv="4h" class="on">4h</button>
         <button data-iv="1d">1d</button>
       </div>
-      <div class="seg" id="fa-sort" title="列表排序：成交额（流动性）/ 最近回踩 / 距 0.618 位远近（由近到远）">
+      <div class="seg" id="fa-sort" title="列表排序：成交额（流动性）/ 最近回踩 / 距 0.618 位远近 / 缺口大小；再点一次当前排序列可切换升序 / 降序">
         <button data-sort="qv" class="on">成交额 ↓</button>
         <button data-sort="recent">最近回踩</button>
         <button data-sort="dist">距0.618</button>
+        <button data-sort="gap">缺口</button>
       </div>
       <div class="tb-spacer"></div>
       <span class="fa-count" id="fa-count"></span>
@@ -403,7 +402,7 @@
       </button>
     </div>
     <div class="fa-thead">
-      <span>品种</span><span>方向</span><span>0.618 位</span><span>现价</span><span>距0.618</span>
+      <span>品种</span><span>方向</span><span>缺口</span><span>0.618 位</span><span>现价</span><span>距0.618</span>
       <span>回踩</span><span>周期</span><span>成交额</span><span>最近回踩</span>
     </div>
     <div class="al-list fa-list" id="fa-list"></div>
